@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>google转发管理 v1.0.1 · 开源免费无限版 (HTML + EXE)</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230ea5e9'/%3E%3Cstop offset='1' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M32 13L13 22.5L32 32L51 22.5L32 13Z' fill='none' stroke='%23ffffff' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M13 41.5L32 51L51 41.5M13 32L32 41.5L51 32' fill='none' stroke='%23e0f2fe' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <style>
+    :root{
+      --bg:#0a0e16;--panel:#111827;--panel2:#0d1320;--line:#1e293b;--fg:#e6edf7;--soft:#94a3b8;--dim:#64748b;
+      --acc:#38bdf8;--pri:#0284c7;--ok:#10b981;--warn:#f59e0b;--err:#ef4444;--gold:#f59e0b;
+    }
+    *{box-sizing:border-box}
+    html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.55 "Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif}
+    body{display:flex;flex-direction:column}
+    a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+    .mono{font-family:Consolas,"Cascadia Mono",ui-monospace,monospace}
+    .app{display:flex;flex:1;min-height:0}
+    .sidebar{width:236px;background:#0c111c;border-right:1px solid var(--line);display:flex;flex-direction:column;flex-shrink:0}
+    .sb-hd{padding:16px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+    .logo{width:34px;height:34px;border-radius:9px;background:linear-gradient(135deg,#0ea5e9,#2563eb);display:grid;place-items:center;flex-shrink:0}
+    .brand h1{margin:0;font-size:14.5px;font-weight:700;line-height:1.2}
+    .brand h1 span{color:var(--acc)}
+    .brand-sub{font-size:11px;color:var(--dim);margin-top:2px}
+    .pill{display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:rgba(16,185,129,.16);color:#6ee7b7;border:1px solid rgba(16,185,129,.4);vertical-align:middle}
+    .nav{padding:10px 8px;display:flex;flex-direction:column;gap:4px;flex:1;overflow:auto}
+    .nav-lbl{font-size:10.5px;color:var(--dim);padding:6px 10px 4px;letter-spacing:.5px;text-transform:uppercase}
+    .nav button{display:flex;align-items:center;justify-content:space-between;width:100%;border:1px solid transparent;background:transparent;color:var(--soft);padding:8px 10px;border-radius:8px;cursor:pointer;font:inherit;text-align:left;transition:.14s}
+    .nav button:hover{background:#131c2e;color:var(--fg)}
+    .nav button.active{background:rgba(56,189,248,.12);border-color:rgba(56,189,248,.35);color:#e0f2fe;font-weight:600}
+    .cnt{font-size:11px;padding:1px 7px;border-radius:999px;background:#162033;color:#93c5fd;font-family:Consolas,monospace}
+    .sb-foot{padding:12px;border-top:1px solid var(--line);font-size:11.5px;color:var(--soft);display:flex;flex-direction:column;gap:8px}
+    .main{flex:1;display:flex;flex-direction:column;min-width:0}
+    .topbar{padding:12px 18px;border-bottom:1px solid var(--line);background:#0d1320;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    .topbar h2{margin:0;font-size:15.5px}
+    .topbar-sub{font-size:11.5px;color:var(--soft);margin-top:2px}
+    .work{flex:1;overflow:auto;padding:16px 18px}
+    .view{display:none}.view.active{display:block}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+    .card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+    .card-hd h3{margin:0;font-size:13.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .subtag{font-size:11px;font-weight:400;color:var(--dim)}
+    .kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}
+    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+    .kpi-lbl{font-size:11.5px;color:var(--soft)}.kpi-val{font-size:21px;font-weight:700;margin:4px 0 2px}.kpi-sub{font-size:11px;color:var(--dim)}
+    .fgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .fgrid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+    .field{margin-bottom:10px}
+    .field label{display:block;font-size:11.5px;color:var(--soft);margin-bottom:4px}
+    input,textarea,select{width:100%;background:var(--panel2);border:1px solid #26354d;color:var(--fg);border-radius:7px;padding:7px 10px;font:inherit;outline:none}
+    input:focus,textarea:focus,select:focus{border-color:var(--acc)}
+    textarea{resize:vertical}
+    .acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid #293852;background:#162033;color:var(--fg);padding:7px 12px;border-radius:7px;cursor:pointer;font:inherit;font-weight:600;transition:.14s;text-decoration:none}
+    button:hover,.btn:hover{background:#1d2b44;border-color:#3b5175;text-decoration:none}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    button.sm,.btn.sm{padding:5px 10px;font-size:12px}
+    button.pri,.btn.pri{background:var(--pri);border-color:#38bdf8;color:#fff}
+    button.pri:hover,.btn.pri:hover{background:#0369a1}
+    button.gold,.btn.gold{background:linear-gradient(135deg,#d97706,#ea580c);border-color:#fbbf24;color:#fff}
+    button.ok,.btn.ok{background:rgba(16,185,129,.18);border-color:rgba(16,185,129,.5);color:#6ee7b7}
+    button.danger{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.45);color:#fca5a5}
+    .banner{padding:11px 14px;border-radius:9px;border:1px solid rgba(56,189,248,.38);background:rgba(14,165,233,.1);display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+    .banner.ok{border-color:rgba(16,185,129,.5);background:rgba(16,185,129,.12);color:#a7f3d0}
+    .banner.warn{border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.11);color:#fde68a}
+    .badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--line);background:#162033;color:var(--soft)}
+    .badge.ok{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.4)}
+    .badge.warn{background:rgba(245,158,11,.16);color:#fde68a;border-color:rgba(245,158,11,.45)}
+    .badge.err{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.45)}
+    .badge.info{background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.4)}
+    .codebox{background:#090d16;border:1px solid var(--line);border-radius:7px;padding:9px 11px;font-size:11.5px;color:#93c5fd;white-space:pre-wrap;word-break:break-all;line-height:1.6}
+    .hint{font-size:11.5px;color:var(--soft)}
+    table{width:100%;border-collapse:collapse;font-size:12px}
+    th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+    th{color:var(--soft);font-weight:600;background:#0d1320}
+    .tbl-wrap{overflow:auto;border:1px solid var(--line);border-radius:8px}
+    .totp-num{display:inline-block;font-size:15px;font-weight:700;letter-spacing:2px;color:#6ee7b7;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);padding:2px 8px;border-radius:6px;cursor:pointer}
+    .totp-num.exp{color:#fde68a;background:rgba(245,158,11,.15);border-color:rgba(245,158,11,.45)}
+    .fam-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}
+    .fam-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:9px}
+    .fam-card.need-v{border-color:rgba(245,158,11,.6)}
+    .fam-card.ready{border-color:rgba(16,185,129,.5)}
+    .fam-slots{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+    .fam-slot{padding:6px;border-radius:6px;border:1px dashed #2c3e5a;background:#0b111e;font-size:10.5px;min-height:46px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:2px}
+    .fam-slot.used{border-style:solid;border-color:rgba(16,185,129,.45);background:rgba(16,185,129,.09)}
+    .fam-slot.spent{border-style:solid;border-color:rgba(148,163,184,.25);opacity:.65}
+    .fam-slot.free{cursor:pointer;color:#7dd3fc}
+    .fam-slot.free:hover{border-color:#38bdf8;background:rgba(56,189,248,.12)}
+    .statusbar{padding:6px 14px;border-top:1px solid var(--line);background:#090d16;font-size:11px;color:var(--dim);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    #toast{position:fixed;right:16px;bottom:36px;z-index:200;background:#141d2e;color:#e0f2fe;padding:9px 14px;border-radius:8px;border:1px solid #334c75;font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none}
+    #toast.on{opacity:1;transform:none}#toast.ok{border-color:#10b981;color:#a7f3d0}#toast.err{border-color:#ef4444;color:#fecaca}
+    @media(max-width:900px){
+      .app{flex-direction:column}.sidebar{width:100%;border-right:0;border-bottom:1px solid var(--line)}
+      .nav{flex-direction:row;overflow-x:auto}.nav-lbl,.sb-foot{display:none}
+      .kpi-grid,.fgrid,.fgrid3,.fam-grid{grid-template-columns:1fr}
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="sb-hd">
+      <div class="logo" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+        </svg>
+      </div>
+      <div class="brand">
+        <h1>google<span>转发管理</span> <span class="pill">v1.0.1 MIT</span></h1>
+        <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <div class="nav-lbl">开源工作区（零限制免费）</div>
+      <button class="active" data-tab="extract" onclick="switchTab('extract')">
+        <span>⚡ 无限提取 RT</span><span class="cnt">∞</span>
+      </button>
+      <button data-tab="totp" onclick="switchTab('totp')">
+        <span>🔑 批量队列 & 2FA</span><span class="cnt" id="cntQueue">0</span>
+      </button>
+      <button data-tab="family" onclick="switchTab('family')">
+        <span>👨‍👩‍👧‍👦 母子家庭组额度</span><span class="cnt" id="cntFam">0</span>
+      </button>
+      <button data-tab="vault" onclick="switchTab('vault')">
+        <span>🗄️ 本地 RT 资产库</span><span class="cnt" id="cntVault">0</span>
+      </button>
+      <button data-tab="desktop" onclick="switchTab('desktop')">
+        <span>💻 开源免费 EXE 全能版</span><span class="cnt">v1.0.1</span>
+      </button>
+    </nav>
+    <div class="sb-foot">
+      <div>许可协议：<b>MIT Open Source</b></div>
+      <div>隐私承诺：100% 本地浏览器运行，不上传任何账号、密码、2FA 或 RT。</div>
+      <a class="btn ok sm" href="http://127.0.0.1:5399/" id="sbExeLink" style="display:none">🚀 进入本机 EXE 控制台</a>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <h2 id="pageTitle">无限提取 RT（纯浏览器 PKCE 开源工作台）</h2>
+        <div class="topbar-sub" id="pageSub">v1.0.1 开源免费 · 零登录零卡密 · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5 代理 IP 登录 · 无限提取 Google RT</div>
+      </div>
+      <div class="acts">
+        <span class="badge info" id="exeStatusBadge">纯网页离线模式</span>
+        <button class="gold sm" onclick="switchTab('desktop')">⬇ 下载开源免费 EXE 版</button>
+      </div>
+    </header>
+
+    <main class="work">
+      <!-- Local EXE Auto-Detected Banner -->
+      <div class="banner ok" id="exeLiveBanner" style="display:none">
+        <div>
+          <b>🚀 已检测到本机正在运行免费无限制版 google转发管理.exe v1.0.1（127.0.0.1:5399）！</b>
+          <div class="hint" style="color:#d1fae5">点击右侧按钮即可直接进入本机全功能桌面控制台（支持 ∞ 无限制自动并发隔离 Chrome、直接接入 HTTP/SOCKS5/账密 IP 登录、UIA 自动填账号密码 2FA、OpenAI 网关无感切号与 29 模型全量验活）。</div>
+        </div>
+        <a class="btn pri" href="http://127.0.0.1:5399/">立即打开全能桌面台 →</a>
+      </div>
+
+      <!-- TAB 1: Unlimited RT Extraction -->
+      <section class="view active" id="tab-extract">
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-lbl">提取次数限制</div><div class="kpi-val" style="color:#34d399">∞ 无限次</div><div class="kpi-sub">MIT 开源免费 · 零卡密零设备绑定</div></div>
+          <div class="kpi"><div class="kpi-lbl">已提取入库 RT</div><div class="kpi-val" id="kVaultCnt" style="color:#38bdf8">0</div><div class="kpi-sub">保存在本机浏览器 localStorage</div></div>
+          <div class="kpi"><div class="kpi-lbl">PKCE 安全模式</div><div class="kpi-val" style="font-size:16px;color:#e0f2fe">S256 纯本地</div><div class="kpi-sub">每次动态生成 Verifier + State</div></div>
+          <div class="kpi"><div class="kpi-lbl">进阶全自动方案</div><div class="kpi-val" style="font-size:16px;color:#fbbf24">v1.0.1 .exe</div><div class="kpi-sub">∞ 无限自动并发 · 直连 IP 登录 · 自动填 2FA</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>⚙ 第 0 步：配置 Google OAuth 客户端参数 <span class="subtag">开源仓库零内置密钥 · 保存在本机浏览器 localStorage</span></h3>
+            <span class="badge warn" id="oauthCfgBadge">未配置</span>
+          </div>
+          <div class="fgrid">
+            <div class="field" style="margin-bottom:0">
+              <label for="exClientId">OAuth Client ID（*.apps.googleusercontent.com）</label>
+              <input id="exClientId" class="mono" autocomplete="off" spellcheck="false" placeholder="输入您的 Google Desktop OAuth Client ID" oninput="saveOAuthCfg()">
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="exClientSecret">OAuth Client Secret（仅本机浏览器换取 Token 时直发 Google）</label>
+              <input id="exClientSecret" type="password" class="mono" autocomplete="new-password" placeholder="输入对应的 Client Secret" oninput="saveOAuthCfg()">
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>第 1 步：生成 Antigravity 官方 OAuth 授权链接 <span class="subtag">建议先在无痕/隔离浏览器完成 Cloud Shell 验证后再点授权</span></h3>
+            <div class="acts">
+              <a class="btn sm" href="https://console.cloud.google.com/welcome/new?cloudshell=true" target="_blank" rel="noopener noreferrer">① 打开 Cloud Shell ↗</a>
+              <button class="gold sm" onclick="generateAuthSession(true)">② 生成并打开授权链接 →</button>
+              <button class="pri sm" onclick="generateAuthSession(false)">仅生成链接</button>
+            </div>
+          </div>
+          <div class="fgrid3">
+            <div class="field"><label for="exPort">本地回调端口（默认 5387）</label><input id="exPort" type="number" value="5387" min="1024" max="65535"></div>
+            <div class="field"><label for="exNote">账号备注（可选）</label><input id="exNote" placeholder="例如：美区 Ultra / 批次01"></div>
+            <div class="field"><label for="exTier">会员标签（可选）</label><input id="exTier" placeholder="pro / ultra5x / ultra20x"></div>
+          </div>
+          <div id="exSessionBox" style="display:none;margin-top:6px">
+            <div class="field">
+              <label>生成的官方授权 URL（可复制到任意独立浏览器/指纹浏览器打开，同意后复制地址栏完整链接到第 2 步）</label>
+              <div class="acts">
+                <input id="exAuthUrl" class="mono" readonly style="flex:1">
+                <button class="sm pri" onclick="copyText($('#exAuthUrl').value,'授权链接已复制')">复制链接</button>
+                <a class="btn sm ok" id="exOpenLink" href="#" target="_blank" rel="noopener noreferrer">新标签打开 ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>第 2 步：粘贴浏览器回调地址提取 RT / AT <span class="subtag">同意授权后地址栏会跳到 http://127.0.0.1:5387/oauth2callback?code=...，整行复制贴入即可</span></h3>
+          </div>
+          <div class="field">
+            <label for="exCallbackInput">粘贴完整回调 URL（或直接粘贴 code 参数值）</label>
+            <input id="exCallbackInput" class="mono" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:5387/oauth2callback?state=...&code=4/0A...">
+          </div>
+          <div class="acts">
+            <button class="gold" id="btnExchange" onclick="exchangeCallbackToRT()">⚡ 立即提取 RT / AT 并存入本地库</button>
+            <button class="sm" onclick="generateExchangeCmd()">📋 生成本机 curl / PowerShell 一键换取命令（防跨域备用）</button>
+          </div>
+          <div id="exResultBox" style="margin-top:12px"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Batch Queue & Local RFC 6238 TOTP -->
+      <section class="view" id="tab-totp">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🔑 批量账号队列 + 纯本地 2FA 实时动态验证码 <span class="subtag">100% 浏览器内存计算（RFC 6238），绝不上传密码与密钥</span></h3>
+            <div class="acts">
+              <button class="sm pri" onclick="parseBatchCreds()">解析队列</button>
+              <button class="sm" onclick="$('#credInput').value='';parseBatchCreds()">清空</button>
+            </div>
+          </div>
+          <textarea id="credInput" class="mono" rows="4" spellcheck="false" placeholder="每行一条，支持 ---- / | / Tab / 空格 / : 分隔（自动识别 3 列或 4 列辅助邮箱）：&#10;alice@gmail.com----MyPass123----JBSWY3DPEHPK3PXP&#10;bob@gmail.com----Pass456----recovery@mail.com----MZXW6YTBOI======" oninput="parseBatchCreds()"></textarea>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <h3>📋 实时 2FA 队列面板 <span class="subtag" id="totpClockHint">每秒自动刷新</span></h3>
+          </div>
+          <div id="credTableWrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Family Group (1 Parent + 5 Disposable Children) -->
+      <section class="view" id="tab-family">
+        <div id="famAlertWrap" style="margin-bottom:10px"></div>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-lbl">母账号总数</div><div class="kpi-val" id="kfParents">0</div><div class="kpi-sub">每母号默认 5 个一次性子号位</div></div>
+          <div class="kpi"><div class="kpi-lbl">总计还可跑额度</div><div class="kpi-val" id="kfRun" style="color:#34d399">0%</div><div class="kpi-sub" id="kfEquiv">等效 0.00 个满额子号</div></div>
+          <div class="kpi"><div class="kpi-lbl">本周期可新增子号空位</div><div class="kpi-val" id="kfFree" style="color:#38bdf8">0</div><div class="kpi-sub">已消耗 + 可跑 ≡ 500% 精确守恒</div></div>
+          <div class="kpi"><div class="kpi-lbl">待重置验证母号</div><div class="kpi-val" id="kfPend" style="color:#fbbf24">0</div><div class="kpi-sub">重置/周刷新后验全 29 模型再加子号</div></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <h3>👨‍👩‍👧‍👦 添加家庭组母账号 <span class="subtag">数据保存在本机浏览器，支持 JSON 备份导出</span></h3>
+            <div class="acts">
+              <button class="sm" onclick="exportFamilyJson()">导出母子备份</button>
+              <button class="gold sm" onclick="addLocalParent()">+ 添加母账号</button>
+            </div>
+          </div>
+          <div class="fgrid3">
+            <div class="field"><label>母账号邮箱</label><input id="fpEmail" placeholder="parent01@gmail.com"></div>
+            <div class="field"><label>会员档位</label><input id="fpTier" value="ultra5x" placeholder="ultra20x / ultra5x / pro"></div>
+            <div class="field"><label>子号上限（默认 5）</label><input id="fpMax" type="number" value="5" min="1" max="10"></div>
+          </div>
+        </div>
+        <div id="famCardsWrap"></div>
+      </section>
+
+      <!-- TAB 4: Local RT Vault & Export -->
+      <section class="view" id="tab-vault">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🗄️ 本地 RT 资产库 <span class="subtag">保存在当前浏览器 localStorage · 支持一键导出 CLIProxyAPI JSON / CSV</span></h3>
+            <div class="acts">
+              <button class="pri sm" onclick="manualImportVault()">+ 手动导入 RT</button>
+              <button class="ok sm" onclick="exportCLIProxy()">导出 CLIProxyAPI JSON</button>
+              <button class="sm" onclick="exportVaultCsv()">导出 CSV</button>
+              <button class="danger sm" onclick="clearVault()">清空全部</button>
+            </div>
+          </div>
+          <div class="fgrid3" style="margin-bottom:8px">
+            <input id="vRt" class="mono" placeholder="粘贴 1//... refresh_token 手动入库">
+            <input id="vEmail" placeholder="邮箱（可选）">
+            <input id="vNote" placeholder="备注 / 档位（如 ultra5x）">
+          </div>
+          <div id="vaultTableWrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Open Source Unrestricted EXE Edition -->
+      <section class="view" id="tab-desktop">
+        <div class="card">
+          <div class="card-hd">
+            <h3>💻 google转发管理.exe — 开源免费无限制全能桌面版 (v1.0.1 MIT)</h3>
+            <div class="acts">
+              <a class="btn gold" href="./releases/google转发管理.exe" download="google转发管理.exe">⬇ 直接下载 google转发管理.exe (v1.0.1)</a>
+              <a class="btn pri" href="http://127.0.0.1:5399/">🚀 已运行？直连 127.0.0.1:5399</a>
+            </div>
+          </div>
+          <p class="hint" style="font-size:12.5px;color:var(--fg);line-height:1.75;margin:0 0 12px">
+            本工具以 <b>MIT 协议完全开源</b>，<b>零登录、零卡密、零提取次数限制、零设备绑定</b>。v1.0.1 起默认开启 <b>∞ 无限制自动并发窗口</b>，并原生支持 <b>直接接入自定义 HTTP / SOCKS5 / 账密代理 IP 进入登录</b>（本机透明认证转发，Chrome 零密码弹窗）：
+          </p>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>核心产品优势</th><th>纯 HTML 网页版（当前页）</th><th>开源免费 EXE 桌面版（v1.0.1）</th></tr></thead>
+              <tbody>
+                <tr><td>无限提取 RT（零卡密/零额度限制）</td><td><span class="badge ok">✓ 支持（PKCE 手动贴回调）</span></td><td><span class="badge ok">✓ 支持（自动监听回调免粘贴）</span></td></tr>
+                <tr><td>∞ 无限制自动并发隔离 Chrome 窗口</td><td>手动多开浏览器</td><td><span class="badge ok">✓ 默认 ∞ 无限制自动并发 + Win32 Job 内核清理</span></td></tr>
+                <tr><td>直接接入代理 IP 进入登录（HTTP/SOCKS5/账密）</td><td>配合浏览器代理插件</td><td><span class="badge ok">✓ 原生支持单条直填 / 按行绑定 / 自定义池 + Webshare 全球去重</span></td></tr>
+                <tr><td>直开 Cloud Shell + UIA 自动填账号/密码/2FA</td><td>实时 2FA 复制辅助</td><td><span class="badge ok">✓ 后台自动填入 + 遇验证码自动置顶暂停</span></td></tr>
+                <tr><td>台子号池补号（OpenAI 网关 + CLIProxyAPI + Webhook）</td><td>支持导出 JSON</td><td><span class="badge ok">✓ /v1/chat/completions 无感切号 + 目录热替换 + 供号 API</span></td></tr>
+                <tr><td>母子家庭组（1 母号 + 5 一次性子号 + 29 模型验活）</td><td><span class="badge ok">✓ 本地追踪与提醒</span></td><td><span class="badge ok">✓ 自动监测重置/周刷新 + 一键实测全 29 模型</span></td></tr>
+                <tr><td>本地加密存储</td><td>浏览器 localStorage</td><td><span class="badge ok">✓ Windows DPAPI 硬件加密（落盘零明文）</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div style="margin-top:12px">
+            <div class="hint" style="margin-bottom:6px">自行从开源源码编译（Windows PowerShell，需 Go 1.22+）：</div>
+            <div class="codebox mono">git clone https://github.com/jiuxukeji/google-rt-manager.git
+cd google-rt-manager
+powershell -ExecutionPolicy Bypass -File .\build.ps1</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <span>google转发管理 v1.0.1 开源免费无限版 (MIT License) · ∞ 无限制自动并发 · 直连代理 IP · 纯本地零上传</span>
+      <span class="mono" id="sbMode">HTML Standalone Mode</span>
+    </footer>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const $$=s=>Array.from(document.querySelectorAll(s));
+const OAUTH_CFG_KEY='kp_oss_oauth_client_v1';
+function getOAuthCfg(){
+  const cid=($('#exClientId')?.value||'').trim();
+  const csec=($('#exClientSecret')?.value||'').trim();
+  if(cid||csec)return {client_id:cid,client_secret:csec};
+  try{return JSON.parse(localStorage.getItem(OAUTH_CFG_KEY)||'{}');}catch{return {};}
+}
+function saveOAuthCfg(){
+  const cid=($('#exClientId')?.value||'').trim();
+  const csec=($('#exClientSecret')?.value||'').trim();
+  localStorage.setItem(OAUTH_CFG_KEY,JSON.stringify({client_id:cid,client_secret:csec}));
+  updateOAuthCfgBadge();
+}
+function updateOAuthCfgBadge(){
+  const cfg=getOAuthCfg();
+  const b=$('#oauthCfgBadge');if(!b)return;
+  if(cfg.client_id&&cfg.client_secret){b.className='badge ok';b.textContent='✓ 已保存于本机浏览器';}
+  else{b.className='badge warn';b.textContent='请先填写 Client ID / Secret';}
+}
+function initOAuthCfg(){
+  try{
+    const cfg=JSON.parse(localStorage.getItem(OAUTH_CFG_KEY)||'{}');
+    if(cfg.client_id&&$('#exClientId'))$('#exClientId').value=cfg.client_id;
+    if(cfg.client_secret&&$('#exClientSecret'))$('#exClientSecret').value=cfg.client_secret;
+  }catch{}
+  updateOAuthCfgBadge();
+}
+const AG_SCOPES=[
+  'openid',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/aicode',
+  'https://www.googleapis.com/auth/cclog',
+  'https://www.googleapis.com/auth/experimentsandconfigs'
+].join(' ');
+
+let TOAST_T=null;
+function toast(msg,kind='info'){
+  const t=$('#toast');t.textContent=msg;
+  t.className='on'+(kind&&kind!=='info'?' '+kind:'');
+  clearTimeout(TOAST_T);TOAST_T=setTimeout(()=>t.classList.remove('on'),kind==='err'?5500:3000);
+}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function copyText(txt,msg){
+  if(navigator.clipboard&&window.isSecureContext){
+    navigator.clipboard.writeText(txt).then(()=>toast(msg||'已复制','ok')).catch(()=>fallbackCopy(txt,msg));
+  }else fallbackCopy(txt,msg);
+}
+function fallbackCopy(txt,msg){
+  const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  try{document.execCommand('copy');toast(msg||'已复制','ok');}catch{toast('请手动复制','err');}
+  document.body.removeChild(ta);
+}
+
+// ---------- Pure-JS SHA-256 & HMAC-SHA1 (100% compatible with file:// & GitHub Pages!) ----------
+function sha256Bytes(ascii){
+  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  const H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bytes=new TextEncoder().encode(ascii);
+  const bitLen=bytes.length*8;
+  const padLen=((bytes.length+9+63)&~63);
+  const buf=new Uint8Array(padLen);buf.set(bytes);buf[bytes.length]=0x80;
+  const dv=new DataView(buf.buffer);dv.setUint32(padLen-4,bitLen>>>0,false);dv.setUint32(padLen-8,Math.floor(bitLen/0x100000000),false);
+  const W=new Int32Array(64);
+  const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+  for(let off=0;off<padLen;off+=64){
+    for(let i=0;i<16;i++)W[i]=dv.getInt32(off+i*4,false);
+    for(let i=16;i<64;i++){
+      const s0=rotr(W[i-15],7)^rotr(W[i-15],18)^(W[i-15]>>>3);
+      const s1=rotr(W[i-2],17)^rotr(W[i-2],19)^(W[i-2]>>>10);
+      W[i]=(W[i-16]+s0+W[i-7]+s1)|0;
+    }
+    let [a,b,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++){
+      const S1=rotr(e,6)^rotr(e,11)^rotr(e,25);
+      const ch=(e&f)^((~e)&g);
+      const t1=(h+S1+ch+K[i]+W[i])|0;
+      const S0=rotr(a,2)^rotr(a,13)^rotr(a,22);
+      const maj=(a&b)^(a&c)^(b&c);
+      const t2=(S0+maj)|0;
+      h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
+    }
+    H[0]=(H[0]+a)|0;H[1]=(H[1]+b)|0;H[2]=(H[2]+c)|0;H[3]=(H[3]+d)|0;
+    H[4]=(H[4]+e)|0;H[5]=(H[5]+f)|0;H[6]=(H[6]+g)|0;H[7]=(H[7]+h)|0;
+  }
+  const out=new Uint8Array(32);const odv=new DataView(out.buffer);
+  for(let i=0;i<8;i++)odv.setUint32(i*4,H[i]>>>0,false);
+  return out;
+}
+function sha1Bytes(msg){
+  const padLen=((msg.length+9+63)&~63);
+  const buf=new Uint8Array(padLen);buf.set(msg);buf[msg.length]=0x80;
+  const dv=new DataView(buf.buffer);const bitLen=msg.length*8;
+  dv.setUint32(padLen-4,bitLen>>>0,false);dv.setUint32(padLen-8,Math.floor(bitLen/0x100000000),false);
+  let h0=0x67452301,h1=0xefcdab89,h2=0x98badcfe,h3=0x10325476,h4=0xc3d2e1f0;
+  const W=new Int32Array(80);const rotl=(x,n)=>(x<<n)|(x>>>(32-n));
+  for(let off=0;off<padLen;off+=64){
+    for(let i=0;i<16;i++)W[i]=dv.getInt32(off+i*4,false);
+    for(let i=16;i<80;i++)W[i]=rotl(W[i-3]^W[i-8]^W[i-14]^W[i-16],1);
+    let a=h0,b=h1,c=h2,d=h3,e=h4;
+    for(let i=0;i<80;i++){
+      let f,k;
+      if(i<20){f=(b&c)|((~b)&d);k=0x5a827999;}
+      else if(i<40){f=b^c^d;k=0x6ed9eba1;}
+      else if(i<60){f=(b&c)|(b&d)|(c&d);k=0x8f1bbcdc;}
+      else{f=b^c^d;k=0xca62c1d6;}
+      const t=(rotl(a,5)+f+e+k+W[i])|0;
+      e=d;d=c;c=rotl(b,30);b=a;a=t;
+    }
+    h0=(h0+a)|0;h1=(h1+b)|0;h2=(h2+c)|0;h3=(h3+d)|0;h4=(h4+e)|0;
+  }
+  const out=new Uint8Array(20);const odv=new DataView(out.buffer);
+  [h0,h1,h2,h3,h4].forEach((v,i)=>odv.setUint32(i*4,v>>>0,false));
+  return out;
+}
+function hmacSha1(key,msg){
+  let k=key.length>64?sha1Bytes(key):key;
+  const ipad=new Uint8Array(64+msg.length), opad=new Uint8Array(64+20);
+  for(let i=0;i<64;i++){const b=i<k.length?k[i]:0;ipad[i]=b^0x36;opad[i]=b^0x5c;}
+  ipad.set(msg,64);opad.set(sha1Bytes(ipad),64);
+  return sha1Bytes(opad);
+}
+function base32Decode(str){
+  const alpha='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean=String(str||'').toUpperCase().replace(/[^A-Z2-7]/g,'');
+  let bits=0,val=0;const out=[];
+  for(const ch of clean){
+    const idx=alpha.indexOf(ch);if(idx<0)continue;
+    val=(val<<5)|idx;bits+=5;
+    if(bits>=8){out.push((val>>>(bits-8))&255);bits-=8;}
+  }
+  return new Uint8Array(out);
+}
+function generateTOTP(secret){
+  const key=base32Decode(secret);if(!key.length)return null;
+  const now=Math.floor(Date.now()/1000);
+  const step=Math.floor(now/30);const rem=30-(now%30);
+  const ctr=new Uint8Array(8);const dv=new DataView(ctr.buffer);
+  dv.setUint32(4,step>>>0,false);dv.setUint32(0,Math.floor(step/0x100000000),false);
+  const h=hmacSha1(key,ctr);
+  const off=h[19]&0x0f;
+  const code=(((h[off]&0x7f)<<24)|(h[off+1]<<16)|(h[off+2]<<8)|h[off+3])%1000000;
+  return {code:String(code).padStart(6,'0'),rem};
+}
+function b64url(bytes){
+  let bin='';for(const b of bytes)bin+=String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function randBytes(n){const b=new Uint8Array(n);crypto.getRandomValues(b);return b;}
+
+// ---------- Tab Switching ----------
+const META={
+  extract:['无限提取 RT（纯浏览器 PKCE 开源工作台）','零登录 · 零卡密 · 零次数限制 · 任何人可免费无限提取 Google Antigravity Refresh Token'],
+  totp:['批量账号队列 & 本地 2FA 计算器','100% 浏览器内存实时计算 RFC 6238 动态 6 位码，零数据上传'],
+  family:['母子家庭组额度（1 母账号 + 5 一次性子账号）','精确统计母账号剩余可跑额度 · 5h/周额度刷新提醒验证全部 29 模型后再加子号'],
+  vault:['本地 RT 资产库 & 导出','保存在当前浏览器 localStorage · 支持一键导出 CLIProxyAPI JSON 与 CSV'],
+  desktop:['开源免费 EXE 全能桌面版 (v1.0.1 MIT)','∞ 无限制自动并发隔离 Chrome · 直接接入 HTTP/SOCKS5/住宅 IP 登录 · UIA 自动填 2FA · 台子无感切号网关'],
+};
+function switchTab(id){
+  $$('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===id));
+  $$('.view').forEach(v=>v.classList.toggle('active',v.id==='tab-'+id));
+  const m=META[id];if(m){$('#pageTitle').textContent=m[0];$('#pageSub').textContent=m[1];}
+  if(id==='family')renderFamily();
+  if(id==='vault')renderVault();
+}
+
+// ---------- TAB 1: PKCE Unlimited RT Extraction ----------
+let CUR_PKCE=null;
+function generateAuthSession(autoOpen){
+  const cfg=getOAuthCfg();
+  if(!cfg.client_id){toast('请先在第 0 步填写 Google OAuth Client ID','err');$('#exClientId')?.focus();return;}
+  const port=Math.max(1024,Math.min(65535,Number($('#exPort').value||5387)));
+  const verifier=b64url(randBytes(32));
+  const challenge=b64url(sha256Bytes(verifier));
+  const state=Array.from(randBytes(12),x=>x.toString(16).padStart(2,'0')).join('');
+  const redirectUri='http://127.0.0.1:'+port+'/oauth2callback';
+  const qs=new URLSearchParams({
+    client_id:cfg.client_id,response_type:'code',scope:AG_SCOPES,
+    redirect_uri:redirectUri,access_type:'offline',prompt:'select_account consent',
+    code_challenge_method:'S256',code_challenge:challenge,state
+  });
+  const authUrl='https://accounts.google.com/o/oauth2/v2/auth?'+qs.toString();
+  CUR_PKCE={verifier,challenge,state,port,redirectUri,note:$('#exNote').value.trim(),tier:$('#exTier').value.trim()};
+  $('#exAuthUrl').value=authUrl;
+  $('#exOpenLink').href=authUrl;
+  $('#exSessionBox').style.display='block';
+  toast('已生成新的 PKCE S256 授权链接（零次数限制）','ok');
+  if(autoOpen)window.open(authUrl,'_blank','noopener,noreferrer');
+}
+
+function parseCallbackCode(raw){
+  const s=String(raw||'').trim();if(!s)return {code:'',state:''};
+  if(/^https?:\/\//i.test(s)){
+    try{const u=new URL(s);return {code:(u.searchParams.get('code')||'').trim(),state:(u.searchParams.get('state')||'').trim()};}catch{}
+  }
+  const m=s.match(/[?&]code=([^&]+)/);if(m)return {code:decodeURIComponent(m[1]),state:''};
+  return {code:s,state:''};
+}
+
+async function exchangeCallbackToRT(){
+  if(!CUR_PKCE){toast('请先点击第 1 步生成授权链接','err');return;}
+  const {code,state}=parseCallbackCode($('#exCallbackInput').value);
+  if(!code){toast('未识别到授权码 code，请粘贴完整回调地址','err');return;}
+  if(state&&state!==CUR_PKCE.state){toast('state 校验不匹配，请使用本次最新生成的授权链接','err');return;}
+  const btn=$('#btnExchange');const box=$('#exResultBox');
+  btn.disabled=true;btn.textContent='正在向 Google 换取 RT/AT…';
+  box.innerHTML='<div class="hint">正在请求 https://oauth2.googleapis.com/token …</div>';
+  try{
+    const cfg=getOAuthCfg();
+    if(!cfg.client_id||!cfg.client_secret)throw new Error('请先在第 0 步填写 OAuth Client ID 与 Client Secret');
+    const form=new URLSearchParams({
+      client_id:cfg.client_id,client_secret:cfg.client_secret,
+      code,grant_type:'authorization_code',
+      redirect_uri:CUR_PKCE.redirectUri,code_verifier:CUR_PKCE.verifier
+    });
+    const r=await fetch('https://oauth2.googleapis.com/token',{
+      method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:form.toString()
+    });
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||!d.refresh_token)throw new Error(d.error_description||d.error||('HTTP '+r.status));
+    let email='';
+    try{
+      const ur=await fetch('https://www.googleapis.com/oauth2/v2/userinfo',{headers:{Authorization:'Bearer '+d.access_token}});
+      const ud=await ur.json();if(ud&&ud.email)email=ud.email;
+    }catch{}
+    saveVaultItem({email:email||'extracted@gmail.com',refresh_token:d.refresh_token,note:CUR_PKCE.note,tier:CUR_PKCE.tier});
+    box.innerHTML='<div class="banner ok"><div><b>✓ 提取成功并已自动保存到本地 RT 资产库！</b><div class="hint" style="color:#d1fae5">账号：'+esc(email||'(已提取)')+' · AT 有效期 '+(d.expires_in||3600)+'s</div></div></div>'+
+      '<div class="field"><label>Refresh Token (RT)</label><div class="acts"><input class="mono" readonly value="'+esc(d.refresh_token)+'" style="flex:1"><button class="sm pri" id="btnCpRt">复制 RT</button></div></div>'+
+      '<div class="field"><label>Access Token (AT)</label><div class="acts"><input class="mono" readonly value="'+esc(d.access_token||'')+'" style="flex:1"><button class="sm" id="btnCpAt">复制 AT</button></div></div>';
+    $('#btnCpRt').onclick=()=>copyText(d.refresh_token,'RT 已复制');
+    $('#btnCpAt').onclick=()=>copyText(d.access_token||'','AT 已复制');
+    $('#exCallbackInput').value='';
+    CUR_PKCE=null;
+    toast('RT 提取成功！','ok');
+  }catch(e){
+    box.innerHTML='<div class="banner warn"><div><b>浏览器直连换取受限或失败：'+esc(e.message)+'</b><div class="hint" style="color:#fde68a">若在网络代理环境或遇浏览器跨域限制，点击下方生成 PowerShell / curl 命令直接在本机终端秒换 RT，或使用开源无限制 <b>google转发管理.exe</b> 自动捕获！</div></div></div>';
+    generateExchangeCmd();
+  }
+  btn.disabled=false;btn.textContent='⚡ 立即提取 RT / AT 并存入本地库';
+}
+
+function generateExchangeCmd(){
+  if(!CUR_PKCE){toast('请先生成第 1 步授权链接','err');return;}
+  const cfg=getOAuthCfg();
+  const {code}=parseCallbackCode($('#exCallbackInput').value);
+  const cVal=code||'<粘贴你的code>';
+  const cid=cfg.client_id||'<YOUR_CLIENT_ID>';
+  const csec=cfg.client_secret||'<YOUR_CLIENT_SECRET>';
+  const cmd=`curl.exe -sS -X POST https://oauth2.googleapis.com/token -H "Content-Type: application/x-www-form-urlencoded" --data-urlencode "client_id=${cid}" --data-urlencode "client_secret=${csec}" --data-urlencode "code=${cVal}" --data-urlencode "grant_type=authorization_code" --data-urlencode "redirect_uri=${CUR_PKCE.redirectUri}" --data-urlencode "code_verifier=${CUR_PKCE.verifier}"`;
+  $('#exResultBox').innerHTML+='<div class="field" style="margin-top:10px"><label>本机终端一键换取 RT 命令（复制到 PowerShell / 终端执行）</label><div class="codebox mono">'+esc(cmd)+'</div><div class="acts" style="margin-top:6px"><button class="sm pri" id="btnCpCmd">复制命令</button></div></div>';
+  $('#btnCpCmd').onclick=()=>copyText(cmd,'命令已复制');
+}
+
+// ---------- TAB 2: Batch Queue & Local RFC 6238 TOTP ----------
+let CRED_LIST=[];
+function parseBatchCreds(){
+  const raw=String($('#credInput').value||'');
+  CRED_LIST=[];
+  for(const ln of raw.split(/\r?\n/)){
+    const t=ln.trim();if(!t||t.startsWith('#')||t.startsWith('//'))continue;
+    let parts=[];
+    if(t.includes('----'))parts=t.split(/\s*----\s*/);
+    else if(t.includes('\t'))parts=t.split(/\t+/);
+    else if(t.includes('|'))parts=t.split(/\s*\|\s*/);
+    else if(t.includes(','))parts=t.split(/\s*,\s*/);
+    else if(/\s+/.test(t))parts=t.split(/\s+/);
+    else if(t.includes(':'))parts=t.split(':');
+    else parts=[t];
+    parts=parts.map(x=>x.trim()).filter(Boolean);
+    const ei=parts.findIndex(p=>p.includes('@')&&!p.toLowerCase().startsWith('otpauth://'));
+    if(ei<0)continue;
+    const email=parts[ei], rest=parts.slice(ei+1), pwd=rest[0]||'';
+    let totp='';
+    for(const cand of rest.slice(1)){
+      const om=cand.match(/[?&]secret=([A-Z2-7=]+)/i);
+      if(om){totp=om[1].toUpperCase();break;}
+      if(cand.includes('@'))continue;
+      const cl=cand.replace(/[\s-]+/g,'').toUpperCase();
+      if(cl.length>=12&&cl.length<=64&&/^[A-Z2-7=]+$/.test(cl)){totp=cl;break;}
+    }
+    CRED_LIST.push({email,pwd,totp});
+  }
+  $('#cntQueue').textContent=String(CRED_LIST.length);
+  renderCredTable();
+}
+function renderCredTable(){
+  const box=$('#credTableWrap');if(!box)return;
+  if(!CRED_LIST.length){box.innerHTML='<div class="hint">在上方粘贴账号队列后，这里会实时显示每个账号的 6 位动态 2FA 验证码与一键复制按钮。</div>';return;}
+  let html='<div class="tbl-wrap"><table><thead><tr><th>#</th><th>邮箱</th><th>密码</th><th>实时 2FA 动态码</th><th style="text-align:right">快捷复制</th></tr></thead><tbody>';
+  CRED_LIST.forEach((c,i)=>{
+    const tp=c.totp?generateTOTP(c.totp):null;
+    const tpHtml=tp?'<span class="totp-num mono'+(tp.rem<=5?' exp':'')+'" onclick="copyText(\''+tp.code+'\',\'2FA 已复制\')">'+tp.code.slice(0,3)+' '+tp.code.slice(3)+' <small>('+tp.rem+'s)</small></span>':'<span class="hint">无 2FA</span>';
+    html+='<tr><td class="mono">'+(i+1)+'</td><td class="mono">'+esc(c.email)+'</td><td class="mono">'+(c.pwd?'••••••••':'-')+'</td><td>'+tpHtml+'</td><td style="text-align:right"><div class="acts" style="justify-content:flex-end">'+
+      '<button class="sm" onclick="copyCred('+i+',\'email\')">邮箱</button>'+
+      (c.pwd?'<button class="sm" onclick="copyCred('+i+',\'pwd\')">密码</button>':'')+
+      (tp?'<button class="sm pri" onclick="copyText(\''+tp.code+'\',\'2FA 已复制\')">2FA</button>':'')+
+      '</div></td></tr>';
+  });
+  html+='</tbody></table></div>';
+  box.innerHTML=html;
+}
+function copyCred(i,k){const c=CRED_LIST[i];if(!c)return;copyText(k==='email'?c.email:c.pwd,(k==='email'?'邮箱':'密码')+'已复制');}
+
+// ---------- TAB 3: Family Group (1 Parent + 5 Disposable Children) ----------
+const FAM_KEY='kp_oss_family_v1';
+function loadFamily(){try{return JSON.parse(localStorage.getItem(FAM_KEY)||'[]');}catch{return [];}}
+function saveFamily(arr){localStorage.setItem(FAM_KEY,JSON.stringify(arr));renderFamily();}
+function addLocalParent(){
+  const email=$('#fpEmail').value.trim().toLowerCase();
+  if(!email||!email.includes('@')){toast('请输入母账号邮箱','err');return;}
+  const maxC=Math.max(1,Math.min(10,Number($('#fpMax').value||5)));
+  const arr=loadFamily();
+  arr.unshift({id:'fam_'+Date.now(),email,tier:$('#fpTier').value.trim()||'ultra5x',maxChildren:maxC,children:[],cycleRetired:0,totalRetired:0,verifyStatus:'unverified'});
+  $('#fpEmail').value='';
+  saveFamily(arr);toast('已添加母账号 '+email,'ok');
+}
+function addLocalChild(pid){
+  const em=prompt('输入新增的一次性子账号邮箱（或备注名）：');if(!em||!em.trim())return;
+  const pct=Number(prompt('输入该子账号初始剩余额度（0~100%，默认 100）：','100'));
+  const arr=loadFamily();const p=arr.find(x=>x.id===pid);if(!p)return;
+  const free=Math.max(0,p.maxChildren-p.children.length-p.cycleRetired);
+  if(free<=0){toast('该母号本周期配额已满，请等待重置/周刷新后再加','err');return;}
+  p.children.push({id:'ch_'+Date.now(),email:em.trim(),remPct:isNaN(pct)?100:Math.max(0,Math.min(100,pct))});
+  saveFamily(arr);toast('已添加一次性子号 '+em.trim(),'ok');
+}
+function retireLocalChild(pid,cid){
+  const arr=loadFamily();const p=arr.find(x=>x.id===pid);if(!p)return;
+  p.children=p.children.filter(c=>c.id!==cid);
+  p.cycleRetired++;p.totalRetired++;
+  saveFamily(arr);toast('一次性子号已消耗淘汰并计入本周期消耗（永不回池）','info');
+}
+function markLocalReset(pid){
+  const arr=loadFamily();const p=arr.find(x=>x.id===pid);if(!p)return;
+  p.cycleRetired=0;p.verifyStatus='pending_verify';
+  saveFamily(arr);toast('已标记周额度刷新，请验证全 29 模型后再加子号！','info');
+}
+function markLocalVerify(pid,ok){
+  const arr=loadFamily();const p=arr.find(x=>x.id===pid);if(!p)return;
+  p.verifyStatus=ok?'all_ok':'partial_fail';
+  saveFamily(arr);toast(ok?'✅ 全 29 模型已标记通过，可立即增加子号跑付！':'已标记模型未全通，暂缓加号',ok?'ok':'err');
+}
+function delLocalParent(pid){if(!confirm('删除此母账号记录？'))return;saveFamily(loadFamily().filter(x=>x.id!==pid));}
+function exportFamilyJson(){
+  const blob=new Blob([JSON.stringify(loadFamily(),null,2)],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='family-groups-backup.json';a.click();
+}
+function renderFamily(){
+  const arr=loadFamily();
+  $('#cntFam').textContent=String(arr.length);
+  $('#kfParents').textContent=String(arr.length);
+  let totRun=0,totFree=0,totPend=0;
+  const alerts=[];
+  const cards=[];
+  for(const p of arr){
+    const actRem=p.children.reduce((s,c)=>s+Number(c.remPct||0),0);
+    const free=Math.max(0,p.maxChildren-p.children.length-p.cycleRetired);
+    const runnable=actRem+free*100;
+    totRun+=runnable;totFree+=free;
+    if(p.verifyStatus==='pending_verify'){
+      totPend++;
+      alerts.push('<div class="banner warn"><div><b>🔔 ['+esc(p.email)+'] 检测到额度重置/周刷新！</b> 请验证全部 29 个模型是否可用，全通过后再增加一次性子账号跑付！</div><div class="acts"><button class="sm ok" onclick="markLocalVerify(\''+p.id+'\',true)">✅ 确认 29/29 全可用</button><button class="sm danger" onclick="markLocalVerify(\''+p.id+'\',false)">⚠ 存在失败模型</button></div></div>');
+    }else if(free>0&&p.verifyStatus!=='partial_fail'){
+      alerts.push('<div class="banner ok"><div><b>📢 ['+esc(p.email)+'] 还可跑 '+Math.round(runnable)+'%（等效 '+(runnable/100).toFixed(2)+' 个子号）</b> · 剩余 '+free+' 个一次性子号名额，可继续加号跑付！</div><button class="sm gold" onclick="addLocalChild(\''+p.id+'\')">➕ 新增一次性子号</button></div>');
+    }
+    let slotsHtml='';
+    for(let i=0;i<p.maxChildren;i++){
+      if(i<p.cycleRetired){
+        slotsHtml+='<div class="fam-slot spent"><b>✓ 已跑完</b><span class="hint">一次性</span></div>';
+      }else if(i-p.cycleRetired<p.children.length){
+        const ch=p.children[i-p.cycleRetired];
+        slotsHtml+='<div class="fam-slot used" title="点击标记该一次性子号跑完淘汰" style="cursor:pointer" onclick="retireLocalChild(\''+p.id+'\',\''+ch.id+'\')"><b style="color:#6ee7b7">⚡ '+Math.round(ch.remPct)+'%</b><span class="mono">'+esc(ch.email.split('@')[0])+'</span></div>';
+      }else{
+        slotsHtml+='<div class="fam-slot free" onclick="addLocalChild(\''+p.id+'\')">+ 空位 #'+(i+1)+'</div>';
+      }
+    }
+    const vBadge=p.verifyStatus==='all_ok'?'<span class="badge ok">✅ 29/29 全模型可用</span>':(p.verifyStatus==='pending_verify'?'<span class="badge warn">🔔 待验全 29 模型</span>':(p.verifyStatus==='partial_fail'?'<span class="badge err">⚠ 模型未全通</span>':'<span class="badge info">未验 29 模型</span>'));
+    cards.push('<div class="fam-card '+(p.verifyStatus==='pending_verify'?'need-v':(free>0?'ready':''))+'">'+
+      '<div class="card-hd" style="margin-bottom:0"><h3>'+esc(p.email)+' <span class="badge ok">'+esc(p.tier)+'</span></h3>'+vBadge+'</div>'+
+      '<div><b style="font-size:17px;color:#34d399">还可跑 '+Math.round(runnable)+'%</b> <span class="hint">（等效 '+(runnable/100).toFixed(2)+' 个子号 · 本周期已耗 '+p.cycleRetired+'/'+p.maxChildren+' · 累计 '+p.totalRetired+'）</span></div>'+
+      '<div class="fam-slots">'+slotsHtml+'</div>'+
+      '<div class="acts" style="justify-content:space-between"><div class="acts">'+
+      '<button class="sm gold" '+(free<=0?'disabled':'')+' onclick="addLocalChild(\''+p.id+'\')">➕ 加一次性子号 ('+free+')</button>'+
+      '<button class="sm" onclick="markLocalReset(\''+p.id+'\')">⏰ 标记周刷新</button>'+
+      '<button class="sm ok" onclick="markLocalVerify(\''+p.id+'\',true)">✓ 29/29 通过</button>'+
+      '</div><button class="sm danger" onclick="delLocalParent(\''+p.id+'\')">删母号</button></div></div>');
+  }
+  $('#kfRun').textContent=Math.round(totRun)+'%';
+  $('#kfEquiv').textContent='约等效 '+(totRun/100).toFixed(2)+' 个满额子号';
+  $('#kfFree').textContent=String(totFree);
+  $('#kfPend').textContent=String(totPend);
+  $('#famAlertWrap').innerHTML=alerts.slice(0,4).join('');
+  $('#famCardsWrap').innerHTML=cards.length?('<div class="fam-grid">'+cards.join('')+'</div>'):'<div class="card hint">尚未添加母账号。如需自动连 Google 实测 5h/周额度重置与一键全量验证 29 模型，请使用开源无限制 <b>google转发管理.exe</b>。</div>';
+}
+
+// ---------- TAB 4: Local RT Vault ----------
+const VAULT_KEY='kp_oss_rt_vault_v1';
+function loadVault(){try{return JSON.parse(localStorage.getItem(VAULT_KEY)||'[]');}catch{return [];}}
+function saveVaultItem(item){
+  const list=loadVault();
+  const idx=list.findIndex(x=>x.refresh_token===item.refresh_token);
+  const rec={id:'rt_'+Date.now(),email:item.email||'',refresh_token:item.refresh_token,note:item.note||'',tier:item.tier||'',at:new Date().toISOString()};
+  if(idx>=0)list[idx]=Object.assign(list[idx],rec);else list.unshift(rec);
+  localStorage.setItem(VAULT_KEY,JSON.stringify(list));
+  renderVault();
+}
+function manualImportVault(){
+  const rt=$('#vRt').value.trim();
+  if(!rt.startsWith('1//')){toast('请输入 1// 开头的有效 RT','err');return;}
+  saveVaultItem({email:$('#vEmail').value.trim()||'manual@gmail.com',refresh_token:rt,note:$('#vNote').value.trim()});
+  $('#vRt').value='';$('#vEmail').value='';$('#vNote').value='';
+  toast('已存入本地 RT 资产库','ok');
+}
+function delVault(i){const l=loadVault();l.splice(i,1);localStorage.setItem(VAULT_KEY,JSON.stringify(l));renderVault();}
+function clearVault(){if(!confirm('清空当前浏览器本地 RT 资产库？'))return;localStorage.removeItem(VAULT_KEY);renderVault();}
+function exportCLIProxy(){
+  const cfg=getOAuthCfg();
+  const list=loadVault().map(x=>({type:'antigravity',email:x.email,refresh_token:x.refresh_token,client_id:cfg.client_id||'',client_secret:cfg.client_secret||'',note:x.note}));
+  const blob=new Blob([JSON.stringify(list,null,2)],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='cliproxy-antigravity-rts.json';a.click();
+}
+function exportVaultCsv(){
+  const rows=[['email','tier','note','refresh_token','created_at']];
+  for(const x of loadVault())rows.push([x.email,x.tier,x.note,x.refresh_token,x.at]);
+  const csv=rows.map(r=>r.map(v=>'"'+String(v||'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
+  const blob=new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='google-rts-export.csv';a.click();
+}
+function renderVault(){
+  const list=loadVault();
+  $('#cntVault').textContent=String(list.length);
+  $('#kVaultCnt').textContent=String(list.length);
+  const box=$('#vaultTableWrap');if(!box)return;
+  if(!list.length){box.innerHTML='<div class="hint">暂无本地 RT 记录。在第 1 页「无限提取 RT」或上方手动导入即可无限存放与导出。</div>';return;}
+  let html='<div class="tbl-wrap"><table><thead><tr><th>邮箱</th><th>标签/备注</th><th>RT 预览</th><th>入库时间</th><th style="text-align:right">操作</th></tr></thead><tbody>';
+  list.forEach((x,i)=>{
+    const prev=x.refresh_token.slice(0,8)+'…'+x.refresh_token.slice(-4);
+    html+='<tr><td class="mono">'+esc(x.email)+'</td><td>'+esc([x.tier,x.note].filter(Boolean).join(' · ')||'-')+'</td><td class="mono">'+esc(prev)+'</td><td class="mono">'+esc(x.at.slice(0,16).replace('T',' '))+'</td><td style="text-align:right"><div class="acts" style="justify-content:flex-end">'+
+      '<button class="sm pri" onclick="copyVaultRt('+i+')">复制 RT</button>'+
+      '<button class="sm danger" onclick="delVault('+i+')">删除</button></div></td></tr>';
+  });
+  html+='</tbody></table></div>';box.innerHTML=html;
+}
+function copyVaultRt(i){const x=loadVault()[i];if(x)copyText(x.refresh_token,'RT 已复制');}
+
+// ---------- Auto-detect Local Unrestricted google转发管理.exe ----------
+async function probeLocalExe(){
+  try{
+    await fetch('http://127.0.0.1:5399/health',{mode:'no-cors',cache:'no-store'});
+    $('#exeLiveBanner').style.display='flex';
+    $('#sbExeLink').style.display='inline-flex';
+    $('#exeStatusBadge').className='badge ok';
+    $('#exeStatusBadge').textContent='✓ 检测到本机 EXE 引擎在线';
+    $('#sbMode').textContent='Local EXE Detected (127.0.0.1:5399)';
+  }catch{}
+}
+
+setInterval(()=>{if(CRED_LIST.length)renderCredTable();},1000);
+window.addEventListener('DOMContentLoaded',()=>{
+  initOAuthCfg();renderVault();renderFamily();renderCredTable();probeLocalExe();
+});
+</script>
+</body>
+</html>

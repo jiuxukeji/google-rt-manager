@@ -1,0 +1,1936 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func listenLoopbackExclusive(port int) (net.Listener, error) {
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				// Windows SO_EXCLUSIVEADDRUSE = ^SO_REUSEADDR (-5): prevents multi-user/local wildcard socket hijacking.
+				sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, ^syscall.SO_REUSEADDR, 1)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.Listen(context.Background(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAuthURL(raw string, expectedPort int, allowDevLocal bool) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 4096 || hasControlOrSpace(s) {
+		return nil, fmt.Errorf("auth_url 缺失、过长或包含非法空白/控制字符")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("auth_url 格式无效")
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme == "https" && host == "accounts.google.com" && strings.HasPrefix(u.Path, "/o/oauth2/") {
+		// Pin redirect_uri strictly to THIS session's loopback callback port so Google can never redirect tokens to an external domain!
+		q := u.Query()
+		wantRedir := fmt.Sprintf("http://127.0.0.1:%d/oauth2callback", expectedPort)
+		if q.Get("redirect_uri") != wantRedir {
+			return nil, fmt.Errorf("安全拦截：auth_url 的 redirect_uri 必须严格绑定当前会话回环端口（%s）", wantRedir)
+		}
+		if q.Get("response_type") != "code" {
+			return nil, fmt.Errorf("安全拦截：auth_url 的 response_type 必须为 code")
+		}
+		return u, nil
+	}
+	if allowDevLocal && (u.Scheme == "http" || u.Scheme == "https") && (host == "127.0.0.1" || host == "localhost") {
+		return u, nil
+	}
+	return nil, fmt.Errorf("安全拦截：生产模式仅允许打开 Google 官方 OAuth 授权地址（https://accounts.google.com/o/oauth2/...）")
+}
+
+func validateProxyOverride(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 256 || hasControlOrSpace(s) {
+		return "", fmt.Errorf("代理地址包含非法空白或控制字符")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("无效代理格式")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" {
+		return "", fmt.Errorf("安全拦截：HTTP 接口仅允许配置本机环回代理（127.0.0.1）")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return s, nil
+	default:
+		return "", fmt.Errorf("不支持的代理协议")
+	}
+}
+
+const (
+	DefaultMaxConcurrentSessions = 0 // 0 = 无限制自动并发窗口 (v1.0.1+)
+	MaxConcurrentSessions        = 0
+	MaxAllowedConcurrency        = 500
+	PortRangeStart               = 5387
+	PortRangeEnd                 = 5450
+	// Strictly hardcoded official Google entry URLs for the guided Cloud Shell workflow:
+	//   Step 1: Directly open Cloud Shell (Google natively redirects unauthenticated Chrome to Sign-In & back)
+	//   Step 2: Cloud Shell landing & anti-gravity verification (pauses on CAPTCHA for user, else auto-continues)
+	//   Step 3: Session's already-validated Antigravity OAuth URL (auto-selects account & consent -> RT/AT)
+	GoogleLoginURL      = "https://accounts.google.com/ServiceLogin?service=cloudconsole&continue=https%3A%2F%2Fconsole.cloud.google.com%2Fwelcome%2Fnew%3Fcloudshell%3Dtrue"
+	CloudShellVerifyURL = "https://console.cloud.google.com/welcome/new?cloudshell=true"
+)
+
+func isGoogleLoginCompletedTitle(rawTitle string) bool {
+	t := strings.TrimSpace(rawTitle)
+	if t == "" {
+		return false
+	}
+	// Strip standard Chromium/Edge suffix
+	for _, suf := range []string{" - Google Chrome", " - Microsoft\u200b Edge", " - Microsoft Edge", " - Chromium"} {
+		if strings.HasSuffix(t, suf) {
+			t = strings.TrimSpace(strings.TrimSuffix(t, suf))
+			break
+		}
+	}
+	low := strings.ToLower(t)
+	if low == "" {
+		return false
+	}
+	// Reject any sign-in / 2FA / account chooser / blank / challenge titles
+	for _, pending := range []string{
+		"登录", "登入", "sign in", "signin", "login",
+		"选择账号", "选择帐户", "choose an account",
+		"验证", "verify", "verification", "challenge", "2-step", "两步",
+		"新标签页", "new tab", "untitled", "about:blank",
+		"accounts.google.com", "servicelogin", "recover", "找回", "privacy", "隐私", "terms", "条款",
+	} {
+		if strings.Contains(low, pending) {
+			return false
+		}
+	}
+	// Match post-login landing title on Cloud Shell / Google Cloud Console / myaccount.google.com
+	for _, okKw := range []string{
+		"google cloud", "cloud shell", "console.cloud.google.com",
+		"google 账号", "google 帐户", "google account",
+		"首页 - google", "home - google", "myaccount.google.com",
+	} {
+		if strings.Contains(low, okKw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudShellLandingTitle(rawTitle string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawTitle))
+	return strings.Contains(low, "google cloud") || strings.Contains(low, "cloud shell") || strings.Contains(low, "console.cloud.google.com")
+}
+
+var validSessionIDRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
+
+type Session struct {
+	ID               string              `json:"session_id"`
+	Slot             int                 `json:"slot"`
+	Port             int                 `json:"port"`
+	Stage            string              `json:"stage"` // prepared|login_google|verify_cloudshell|waiting|code_received|extracting|verifying|done|timeout|cancelled|error
+	FlowMode         string              `json:"flow_mode"`
+	AutoOpen         bool                `json:"auto_open"`
+	AutoPilot        bool                `json:"auto_pilot"`
+	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
+	PauseReason      string              `json:"pause_reason,omitempty"`
+	CurrentURL       string              `json:"current_url,omitempty"`
+	ProxyIP          string              `json:"proxy_ip,omitempty"`
+	ProxyCountry     string              `json:"proxy_country,omitempty"`
+	ProxyRegion      string              `json:"proxy_region,omitempty"`
+	ProxySlot        string              `json:"proxy_slot,omitempty"`
+	VerifyMode       string              `json:"verify_mode,omitempty"`
+	Note             string              `json:"note"`
+	TierTag          string              `json:"tier_tag"`
+	AuthURL          string              `json:"auth_url,omitempty"`
+	Code             string              `json:"code,omitempty"`
+	Error            string              `json:"error,omitempty"`
+	ResultText       string              `json:"result_text,omitempty"`
+	StepHint         string              `json:"step_hint,omitempty"`
+	LoginDetected    bool                `json:"login_detected,omitempty"`
+	CreatedAt        time.Time           `json:"created_at"`
+	DeadlineAt       time.Time           `json:"deadline_at"`
+	FinishedAt       *time.Time          `json:"finished_at,omitempty"`
+	Browser          BrowserLaunchResult `json:"browser"`
+	ProfileDir       string              `json:"-"`
+	ExpectedState    string              `json:"-"`
+	PKCEVerifier     string              `json:"-"`
+	ActiveProxy      string              `json:"-"`
+	Creds            *SessionCredentials `json:"-"`
+	proxyForwarder   *sessionProxyForwarder
+	jobHandle        syscall.Handle
+	listener         net.Listener
+	server           *http.Server
+	timer            *time.Timer
+}
+
+type SessionView struct {
+	ID               string              `json:"session_id"`
+	Slot             int                 `json:"slot"`
+	Port             int                 `json:"port"`
+	Stage            string              `json:"stage"`
+	FlowMode         string              `json:"flow_mode"`
+	AutoOpen         bool                `json:"auto_open"`
+	AutoPilot        bool                `json:"auto_pilot"`
+	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
+	PauseReason      string              `json:"pause_reason,omitempty"`
+	CurrentURL       string              `json:"current_url,omitempty"`
+	ProxyIP          string              `json:"proxy_ip,omitempty"`
+	ProxyCountry     string              `json:"proxy_country,omitempty"`
+	ProxyRegion      string              `json:"proxy_region,omitempty"`
+	ProxySlot        string              `json:"proxy_slot,omitempty"`
+	VerifyMode       string              `json:"verify_mode,omitempty"`
+	Note             string              `json:"note"`
+	TierTag          string              `json:"tier_tag"`
+	AuthURL          string              `json:"auth_url,omitempty"`
+	Code             string              `json:"code,omitempty"`
+	Error            string              `json:"error,omitempty"`
+	ResultText       string              `json:"result_text,omitempty"`
+	StepHint         string              `json:"step_hint,omitempty"`
+	LoginDetected    bool                `json:"login_detected,omitempty"`
+	AccountEmail     string              `json:"account_email,omitempty"`
+	HasPassword      bool                `json:"has_password,omitempty"`
+	HasTOTP          bool                `json:"has_totp,omitempty"`
+	TOTPCode         string              `json:"totp_code,omitempty"`
+	TOTPRemaining    int                 `json:"totp_remaining,omitempty"`
+	CreatedAt        string              `json:"created_at"`
+	DeadlineAt       string              `json:"deadline_at"`
+	RemainingSec     int                 `json:"remaining_sec"`
+	Active           bool                `json:"active"`
+	Browser          BrowserLaunchResult `json:"browser"`
+}
+
+func isActiveStage(stage string) bool {
+	switch stage {
+	case "prepared", "login_google", "verify_cloudshell", "waiting", "code_received", "extracting", "verifying":
+		return true
+	default:
+		return false
+	}
+}
+
+type SessionManager struct {
+	mu            sync.Mutex
+	sessions      map[string]*Session
+	reservedPort  map[int]string
+	rootDir       string
+	timeout       time.Duration
+	defaultProxy  string
+	devMode       bool
+	vault         *LocalVault
+	maxConcurrent int
+	nextSlot      int
+}
+
+func newSessionManager(timeout time.Duration, defaultProxy string, devMode bool, vault *LocalVault, maxConcurrent int) *SessionManager {
+	home, _ := os.UserHomeDir()
+	rootDir := filepath.Join(home, ".kp-ag-browser")
+	_ = os.MkdirAll(rootDir, 0o700)
+	if maxConcurrent < 0 {
+		maxConcurrent = DefaultMaxConcurrentSessions
+	}
+	if maxConcurrent > MaxAllowedConcurrency {
+		maxConcurrent = MaxAllowedConcurrency
+	}
+	mgr := &SessionManager{
+		sessions:      make(map[string]*Session),
+		reservedPort:  make(map[int]string),
+		rootDir:       rootDir,
+		timeout:       timeout,
+		defaultProxy:  defaultProxy,
+		devMode:       devMode,
+		vault:         vault,
+		maxConcurrent: maxConcurrent,
+	}
+	// Sweep stale leftover isolated Chrome profile dirs from prior power loss / crashes (>10 min old)
+	go mgr.sweepStaleProfiles()
+	return mgr
+}
+
+func (m *SessionManager) MaxConcurrent() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.maxConcurrent
+}
+
+func (m *SessionManager) SetMaxConcurrent(n int) int {
+	if n <= 0 {
+		n = 0 // 0 = 无限制自动并发
+	}
+	if n > MaxAllowedConcurrency {
+		n = MaxAllowedConcurrency
+	}
+	m.mu.Lock()
+	m.maxConcurrent = n
+	m.mu.Unlock()
+	return n
+}
+
+func (m *SessionManager) sweepStaleProfiles() {
+	entries, err := os.ReadDir(m.rootDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-10 * time.Minute)
+	for _, e := range entries {
+		if !e.IsDir() || !validSessionIDRe.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		full := filepath.Join(m.rootDir, e.Name())
+		_ = removeProfileDir(full)
+	}
+}
+
+func (m *SessionManager) activeCountLocked() int {
+	n := 0
+	for _, s := range m.sessions {
+		if isActiveStage(s.Stage) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *SessionManager) pickFreePortLocked(sessionID string) (int, net.Listener, error) {
+	for p := PortRangeStart; p <= PortRangeEnd; p++ {
+		if _, used := m.reservedPort[p]; used {
+			continue
+		}
+		ln, err := listenLoopbackExclusive(p)
+		if err == nil {
+			// Keep exclusive listener held open until Launch() serves on it to prevent local port-squatting TOCTOU!
+			m.reservedPort[p] = sessionID
+			return p, ln, nil
+		}
+	}
+	// Fallback to OS-assigned ephemeral loopback port (49152-65535) so Windows SO_EXCLUSIVEADDRUSE TIME_WAIT
+	// during high-volume continuous batch extraction can NEVER exhaust the callback port pool.
+	for attempt := 0; attempt < 16; attempt++ {
+		ln, err := listenLoopbackExclusive(0)
+		if err != nil {
+			continue
+		}
+		tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+		if !ok || tcpAddr.Port < 1024 || tcpAddr.Port > 65535 {
+			_ = ln.Close()
+			continue
+		}
+		if _, used := m.reservedPort[tcpAddr.Port]; used {
+			_ = ln.Close()
+			continue
+		}
+		m.reservedPort[tcpAddr.Port] = sessionID
+		return tcpAddr.Port, ln, nil
+	}
+	return 0, nil, fmt.Errorf("无法分配本地回环回调端口（固定池与临时端口均不可用）")
+}
+
+func (m *SessionManager) pruneOldLocked() {
+	if len(m.sessions) <= 25 {
+		return
+	}
+	type finishedItem struct {
+		id string
+		at time.Time
+	}
+	var finished []finishedItem
+	for id, s := range m.sessions {
+		if !isActiveStage(s.Stage) {
+			at := s.CreatedAt
+			if s.FinishedAt != nil {
+				at = *s.FinishedAt
+			}
+			finished = append(finished, finishedItem{id: id, at: at})
+		}
+	}
+	sort.Slice(finished, func(i, j int) bool { return finished[i].at.Before(finished[j].at) })
+	for len(finished) > 20 {
+		delete(m.sessions, finished[0].id)
+		finished = finished[1:]
+	}
+}
+
+func (m *SessionManager) toViewLocked(s *Session) SessionView {
+	active := isActiveStage(s.Stage)
+	rem := 0
+	if active {
+		sec := int(time.Until(s.DeadlineAt).Seconds())
+		if sec > 0 {
+			rem = sec
+		}
+	}
+	var acctEmail, totpCode string
+	var hasPwd, hasTotp bool
+	var totpRem int
+	if s.Creds != nil {
+		acctEmail = s.Creds.Email
+		hasPwd = s.Creds.Password != ""
+		if s.Creds.TOTPSecret != "" {
+			hasTotp = true
+			if active {
+				if c, r, err := generateTOTPNow(s.Creds.TOTPSecret); err == nil {
+					totpCode = c
+					totpRem = r
+				}
+			}
+		}
+	}
+	return SessionView{
+		ID:               s.ID,
+		Slot:             s.Slot,
+		Port:             s.Port,
+		Stage:            s.Stage,
+		FlowMode:         s.FlowMode,
+		AutoOpen:         s.AutoOpen,
+		AutoPilot:        s.AutoPilot,
+		PausedForCaptcha: s.PausedForCaptcha,
+		PauseReason:      s.PauseReason,
+		CurrentURL:       s.CurrentURL,
+		ProxyIP:          s.ProxyIP,
+		ProxyCountry:     s.ProxyCountry,
+		ProxyRegion:      s.ProxyRegion,
+		ProxySlot:        s.ProxySlot,
+		VerifyMode:       s.VerifyMode,
+		Note:             s.Note,
+		TierTag:          s.TierTag,
+		AuthURL:          s.AuthURL,
+		Code:             s.Code,
+		Error:            s.Error,
+		ResultText:       s.ResultText,
+		StepHint:         s.StepHint,
+		LoginDetected:    s.LoginDetected,
+		AccountEmail:     acctEmail,
+		HasPassword:      hasPwd,
+		HasTOTP:          hasTotp,
+		TOTPCode:         totpCode,
+		TOTPRemaining:    totpRem,
+		CreatedAt:        s.CreatedAt.UTC().Format(time.RFC3339),
+		DeadlineAt:       s.DeadlineAt.UTC().Format(time.RFC3339),
+		RemainingSec:     rem,
+		Active:           active,
+		Browser:          s.Browser,
+	}
+}
+
+func (m *SessionManager) Prepare(autoOpen bool, note, tierTag string, creds *SessionCredentials) (*SessionView, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneOldLocked()
+
+	active := m.activeCountLocked()
+	if m.maxConcurrent > 0 && active >= m.maxConcurrent {
+		return nil, active, fmt.Errorf("当前并发窗口上限为 %d 个（运行中 %d 个），可在右上角切换为「∞ 无限制自动并发」", m.maxConcurrent, active)
+	}
+
+	rawID := make([]byte, 12)
+	_, _ = rand.Read(rawID)
+	sid := hex.EncodeToString(rawID)
+
+	port, ln, err := m.pickFreePortLocked(sid)
+	if err != nil {
+		return nil, active, err
+	}
+
+	profileDir := filepath.Join(m.rootDir, sid)
+	_ = os.MkdirAll(profileDir, 0o700)
+
+	now := time.Now()
+	slot := m.nextSlot
+	m.nextSlot++
+
+	var cleanCreds *SessionCredentials
+	if creds != nil {
+		em := strings.TrimSpace(creds.Email)
+		pw := creds.Password
+		tp := normalizeTOTPSecret(creds.TOTPSecret)
+		if len(em) > 160 {
+			em = em[:160]
+		}
+		if len(pw) > 256 {
+			pw = pw[:256]
+		}
+		if len(tp) > 128 {
+			tp = tp[:128]
+		}
+		if em != "" || pw != "" || tp != "" {
+			cleanCreds = &SessionCredentials{Email: em, Password: pw, TOTPSecret: tp}
+		}
+	}
+
+	s := &Session{
+		ID:         sid,
+		Slot:       slot,
+		Port:       port,
+		Stage:      "prepared",
+		AutoOpen:   autoOpen,
+		Note:       note,
+		TierTag:    tierTag,
+		CreatedAt:  now,
+		DeadlineAt: now.Add(m.timeout),
+		ProfileDir: profileDir,
+		Creds:      cleanCreds,
+		listener:   ln,
+	}
+
+	// Hard lifecycle timer: if not finished within 5 minutes, reclaim port,
+	// kill isolated Chrome process tree, wipe profile dir, and release the slot.
+	s.timer = time.AfterFunc(m.timeout, func() {
+		m.reclaimTimeout(sid)
+	})
+
+	m.sessions[sid] = s
+	v := m.toViewLocked(s)
+	return &v, active + 1, nil
+}
+
+func (m *SessionManager) reclaimTimeout(sessionID string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok || !isActiveStage(s.Stage) {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	s.Stage = "timeout"
+	s.Error = "超过 5 分钟未完成登录与验证，已自动关闭回调端口、清理浏览器进程并释放窗口席位"
+	s.Code = ""
+	s.PKCEVerifier = ""
+	if s.Creds != nil {
+		s.Creds.Wipe()
+		s.Creds = nil
+	}
+	s.FinishedAt = &now
+	srv := s.server
+	s.server = nil
+	ln := s.listener
+	s.listener = nil
+	fwd := s.proxyForwarder
+	s.proxyForwarder = nil
+	hJob := s.jobHandle
+	s.jobHandle = 0
+	profileDir := s.ProfileDir
+	delete(m.reservedPort, s.Port)
+	m.mu.Unlock()
+
+	if fwd != nil {
+		fwd.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	terminateBrowserJob(hJob)
+	_ = removeProfileDir(profileDir)
+}
+
+func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyOverride, flowMode string, autoPilot bool, upstreamProxy *UpstreamProxySpec) (*SessionView, error) {
+	cleanProxyOverride, err := validateProxyOverride(proxyOverride)
+	if err != nil {
+		return nil, err
+	}
+	if upstreamProxy != nil {
+		if err := validateUpstreamProxySpec(upstreamProxy); err != nil {
+			upstreamProxy.Wipe()
+			return nil, err
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(flowMode))
+	if mode != "guided" {
+		mode = "direct"
+	}
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("会话不存在或已回收")
+	}
+	if s.Stage != "prepared" {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("会话已启动或已结束（状态: %s），禁止重复启动", s.Stage)
+	}
+	port := s.Port
+	parsedURL, err := validateAuthURL(authURL, port, m.devMode)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	expectedState := strings.TrimSpace(parsedURL.Query().Get("state"))
+	profileDir := s.ProfileDir
+	slot := s.Slot
+	ln := s.listener
+	s.listener = nil
+	s.AuthURL = authURL
+	s.ExpectedState = expectedState
+	s.AutoOpen = autoOpen
+	s.FlowMode = mode
+	s.AutoPilot = autoPilot && autoOpen
+	if mode == "guided" && autoOpen {
+		s.Stage = "login_google"
+		if s.AutoPilot && s.Creds != nil && s.Creds.Email != "" {
+			s.StepHint = "🤖 智能托管已启动：直开 Cloud Shell → 自动填入账号/密码/2FA（跳验证码自动暂停等你完成，不跳自动完成全部流程）"
+		} else {
+			s.StepHint = "第 1 步：已直开 Cloud Shell（自动跳原生 Google 登录页），登完自动进入 Cloud Shell 验证并推进至提取 RT"
+		}
+	} else {
+		s.Stage = "waiting"
+		s.StepHint = "请在浏览器同意授权，回调将自动捕获并提取 RT/AT"
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth2callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedHostHeader(r.Host, port) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+		if expectedState != "" {
+			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("Invalid OAuth state (CSRF check failed)"))
+				return
+			}
+		}
+		code := strings.TrimSpace(r.URL.Query().Get("code"))
+		if len(code) > 1024 {
+			code = ""
+		}
+		for i := 0; i < len(code); i++ {
+			if code[i] < 0x21 || code[i] > 0x7e {
+				code = ""
+				break
+			}
+		}
+		errParam := strings.TrimSpace(r.URL.Query().Get("error"))
+		if len(errParam) > 64 {
+			errParam = errParam[:64]
+		}
+
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		var srvToClose *http.Server
+		var failedFwd *sessionProxyForwarder
+		var failedJob syscall.Handle
+		cleanupFailedProfile := ""
+		var localComplete *localOAuthCompleteParams
+		if exists && isActiveStage(cur.Stage) {
+			if code != "" {
+				if cur.PKCEVerifier != "" && m.vault != nil {
+					// Standalone local mode: immediately wipe code & PKCE verifier and extract RT/AT locally in Go!
+					fallbackEmail := ""
+					if cur.Creds != nil {
+						fallbackEmail = cur.Creds.Email
+					}
+					localComplete = &localOAuthCompleteParams{
+						SessionID:     sessionID,
+						Code:          code,
+						Port:          cur.Port,
+						PKCEVerifier:  cur.PKCEVerifier,
+						VerifyMode:    cur.VerifyMode,
+						ActiveProxy:   cur.ActiveProxy,
+						Note:          cur.Note,
+						TierTag:       cur.TierTag,
+						ProxyIP:       cur.ProxyIP,
+						ProxyCountry:  cur.ProxyCountry,
+						ProxyRegion:   cur.ProxyRegion,
+						FallbackEmail: fallbackEmail,
+					}
+					cur.Code = ""
+					cur.PKCEVerifier = ""
+					cur.Stage = "extracting"
+					cur.Error = ""
+					cur.PausedForCaptcha = false
+					cur.PauseReason = ""
+					cur.StepHint = "✓ 已捕获授权码，正在本机换取 RT/AT 并按策略验活入库…"
+				} else {
+					cur.Code = code
+					cur.Stage = "code_received"
+					cur.Error = ""
+				}
+			} else {
+				cur.Stage = "error"
+				if errParam != "" {
+					cur.Error = "Google 拒绝授权: " + errParam
+				} else {
+					cur.Error = "回调缺少 code 参数"
+				}
+				if cur.timer != nil {
+					cur.timer.Stop()
+					cur.timer = nil
+				}
+				now := time.Now()
+				cur.FinishedAt = &now
+				cur.Code = ""
+				cur.PKCEVerifier = ""
+				if cur.Creds != nil {
+					cur.Creds.Wipe()
+					cur.Creds = nil
+				}
+				failedFwd = cur.proxyForwarder
+				cur.proxyForwarder = nil
+				cleanupFailedProfile = cur.ProfileDir
+				failedJob = cur.jobHandle
+				cur.jobHandle = 0
+				delete(m.reservedPort, cur.Port)
+			}
+			srvToClose = cur.server
+			cur.server = nil
+		}
+		m.mu.Unlock()
+		if failedFwd != nil {
+			failedFwd.Close()
+		}
+		if localComplete != nil {
+			go m.completeLocalOAuthSession(*localComplete)
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if code != "" {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#4ade80">✓ 授权成功（已自动回传）</h2><p>本机引擎已自动捕获授权码，正在本机提取 RT/AT 并加密存入本地账号库，你可以关闭此标签页。</p></body></html>`))
+		} else {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#f87171">✗ 授权未完成</h2><p>未收到授权码，窗口与临时缓存将自动关闭清理，请返回控制台重试。</p></body></html>`))
+		}
+		if srvToClose != nil {
+			go func() {
+				time.Sleep(400 * time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = srvToClose.Shutdown(ctx)
+				cancel()
+			}()
+		}
+		if cleanupFailedProfile != "" || failedJob != 0 {
+			go func(pdir string, hj syscall.Handle) {
+				time.Sleep(1500 * time.Millisecond)
+				terminateBrowserJob(hj)
+				_ = removeProfileDir(pdir)
+			}(cleanupFailedProfile, failedJob)
+		}
+	})
+
+	if ln == nil {
+		var lerr error
+		ln, lerr = listenLoopbackExclusive(port)
+		if lerr != nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("监听本地回调端口 %d 失败: %v", port, lerr)
+		}
+	}
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	s.server = srv
+	go func() { _ = srv.Serve(ln) }()
+
+	px := cleanProxyOverride
+	if upstreamProxy != nil {
+		fwd, fErr := startSessionProxyForwarder(upstreamProxy, m.defaultProxy)
+		if fErr != nil {
+			upstreamProxy.Wipe()
+			_ = srv.Close()
+			s.server = nil
+			m.mu.Unlock()
+			return nil, fErr
+		}
+		s.proxyForwarder = fwd
+		s.ProxyIP = upstreamProxy.ExitIP
+		s.ProxyCountry = upstreamProxy.CountryCode
+		s.ProxyRegion = upstreamProxy.Region
+		s.ProxySlot = upstreamProxy.Slot
+		upstreamProxy.Wipe()
+		px = fwd.LocalProxyURL()
+	}
+	if px == "" {
+		px = m.defaultProxy
+	}
+	s.ActiveProxy = px
+	startSmartFlow := false
+	if autoOpen {
+		initialURL := authURL
+		if mode == "guided" {
+			// Directly open CloudShellVerifyURL: unauthenticated fresh Chrome natively redirects to
+			// Google's real accounts.google.com/v3/signin?service=cloudconsole... (no artificial hl=zh-CN)
+			// and lands directly on Cloud Shell once sign-in finishes!
+			initialURL = CloudShellVerifyURL
+		}
+		res, hJob := launchIsolatedBrowser(initialURL, px, profileDir, slot)
+		s.Browser = res
+		s.jobHandle = hJob
+		startSmartFlow = res.Launched && hJob != 0
+	} else {
+		s.Browser = BrowserLaunchResult{Launched: false, Manual: true, Profile: profileDir}
+	}
+	v := m.toViewLocked(s)
+	m.mu.Unlock()
+	if startSmartFlow {
+		go m.runSmartFlow(sessionID)
+	}
+	return &v, nil
+}
+
+// SetAutoPilot toggles autonomous step progression for an active session at any time.
+func (m *SessionManager) SetAutoPilot(sessionID string, enabled bool) (*SessionView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || !isActiveStage(s.Stage) {
+		return nil, fmt.Errorf("会话不存在或已结束")
+	}
+	s.AutoPilot = enabled && s.AutoOpen
+	if s.AutoPilot {
+		s.PausedForCaptcha = false
+		s.PauseReason = ""
+		s.StepHint = "🤖 已恢复智能托管，正在检测当前浏览器页面状态并自动推进…"
+	} else {
+		s.StepHint = "已切换为手动模式，你可以直接操作浏览器或点击卡片分步按钮"
+	}
+	v := m.toViewLocked(s)
+	return &v, nil
+}
+
+// runSmartFlow drives the pure-Win32 UIA + SendInput state machine (ZERO CDP, ZERO CAPTCHA bypass):
+//   - Directly monitors this session's isolated Chrome window URL & web controls via IUIAutomation.
+//   - Automatically fills Email -> Password -> live RFC 6238 2FA code as each page loads.
+//   - Immediately PAUSES and alerts the user whenever ANY CAPTCHA / reCAPTCHA / human or phone verification appears;
+//     automatically RESUMES the instant the user completes it in the browser!
+//   - On Cloud Shell landing: accepts first-time ToS if shown; pauses if Cloud Shell shows human verification;
+//     once Cloud Shell settles cleanly without challenges, automatically opens OAuth, selects the account, and clicks Continue/Allow!
+func (m *SessionManager) runSmartFlow(sessionID string) {
+	uia, err := newUIASession()
+	if err != nil {
+		m.watchGoogleLoginFallback(sessionID)
+		return
+	}
+	defer uia.Close()
+
+	ticker := time.NewTicker(900 * time.Millisecond)
+	defer ticker.Stop()
+
+	var (
+		emailSentAt        time.Time
+		pwdSentAt          time.Time
+		totpSentAt         time.Time
+		select2faSentAt    time.Time
+		interstitialSentAt time.Time
+		tosSentAt          time.Time
+		startCSButtonAt    time.Time
+		oauthChooserSentAt time.Time
+		oauthConsentSentAt time.Time
+		reloadCount        int
+		lastReloadAt       time.Time
+		cloudShellFirstAt  time.Time
+		cloudShellReadyAt  time.Time
+		wasCaptchaPaused   bool
+		captchaAlerted     bool
+		oauthAdvanced      bool
+	)
+
+	setHint := func(hint string) {
+		m.mu.Lock()
+		if cur, ok := m.sessions[sessionID]; ok && isActiveStage(cur.Stage) {
+			cur.StepHint = hint
+		}
+		m.mu.Unlock()
+	}
+
+	for range ticker.C {
+		m.mu.Lock()
+		s, ok := m.sessions[sessionID]
+		if !ok || s.jobHandle == 0 || (s.Stage != "login_google" && s.Stage != "verify_cloudshell" && s.Stage != "waiting") {
+			m.mu.Unlock()
+			return
+		}
+		hJob := s.jobHandle
+		stage := s.Stage
+		autoPilot := s.AutoPilot
+		var email, password, totpSecret string
+		if s.Creds != nil {
+			email = s.Creds.Email
+			password = s.Creds.Password
+			totpSecret = s.Creds.TOTPSecret
+		}
+		m.mu.Unlock()
+
+		hwnd, title := findJobBrowserWindow(hJob)
+		if hwnd == 0 {
+			continue
+		}
+		snap := uia.InspectWindow(hwnd, title)
+		if snap == nil {
+			continue
+		}
+		safeURL := sanitizeURLForUI(snap.URL)
+		if safeURL != "" {
+			m.mu.Lock()
+			if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+				cur.CurrentURL = safeURL
+			}
+			m.mu.Unlock()
+		}
+
+		pageState, reason := classifyGooglePage(snap, totpSecret != "")
+
+		// 1) Transient proxy/network error page -> auto-click Reload up to 2 times
+		if pageState == "network_error" {
+			if autoPilot && reloadCount < 2 && time.Since(lastReloadAt) > 3*time.Second {
+				okClick := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(name)
+					return low == "reload" || low == "重新加载"
+				})
+				if okClick {
+					reloadCount++
+					lastReloadAt = time.Now()
+					setHint(fmt.Sprintf("检测到页面连接波动，已自动点击刷新重试（%d/2）…", reloadCount))
+				}
+			}
+			continue
+		}
+
+		// 2) STRICT ANTI-CAPTCHA / MANUAL CHALLENGE PAUSE:
+		// Never click or type on any CAPTCHA/reCAPTCHA/human-verification challenge; hand control to the user!
+		if pageState == "captcha" {
+			wasCaptchaPaused = true
+			cloudShellReadyAt = time.Time{}
+			m.mu.Lock()
+			if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+				cur.PausedForCaptcha = true
+				cur.PauseReason = reason
+				cur.StepHint = "⚠ 检测到" + reason + "，已自动暂停！请直接在浏览器手动完成验证，完成后将自动继续下一步"
+			}
+			m.mu.Unlock()
+			if !captchaAlerted {
+				bringWindowFront(hwnd)
+				captchaAlerted = true
+			}
+			continue
+		}
+
+		// Clear CAPTCHA pause flag as soon as the user completes verification and Google moves on!
+		if captchaAlerted {
+			captchaAlerted = false
+			m.mu.Lock()
+			if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+				cur.PausedForCaptcha = false
+				cur.PauseReason = ""
+				cur.StepHint = "✓ 检测到手动验证已完成，自动恢复后续流程…"
+			}
+			m.mu.Unlock()
+		}
+
+		// 3) Always track login -> Cloud Shell transition accurately via verified URL (even in manual mode)
+		if stage == "login_google" && (pageState == "cloudshell_loading" || pageState == "cloudshell_tos" || pageState == "cloudshell_ready") {
+			if cloudShellFirstAt.IsZero() {
+				cloudShellFirstAt = time.Now()
+			}
+			m.mu.Lock()
+			if cur, exists := m.sessions[sessionID]; exists && cur.Stage == "login_google" {
+				cur.Stage = "verify_cloudshell"
+				cur.LoginDetected = true
+				if cur.AutoPilot {
+					cur.StepHint = "✓ 已登录并直达 Cloud Shell！正在检测是否有验证弹窗（无验证将自动跳转授权提取 RT）…"
+				} else {
+					cur.StepHint = "✓ 已检测到进入 Cloud Shell！完成页面验证后点下方「跳转授权提取 RT」"
+				}
+			}
+			m.mu.Unlock()
+			stage = "verify_cloudshell"
+		}
+
+		if !autoPilot {
+			continue
+		}
+
+		// 4) Smart Autonomous Step Execution
+		switch pageState {
+		case "google_email":
+			if email != "" && emailSentAt.IsZero() {
+				typed, err := uia.FocusAndTypeEdit(hwnd, func(ed uiaEditInfo) bool {
+					return ed.IsEnabled && !ed.IsPassword && (strings.EqualFold(ed.Automation, "identifierId") || !strings.Contains(strings.ToLower(ed.Name), "captcha"))
+				}, email, true)
+				if err == nil && typed {
+					emailSentAt = time.Now()
+					setHint("✓ 已自动填入邮箱，等待进入密码页（如跳验证码将自动暂停等你完成）…")
+				}
+			}
+
+		case "google_password":
+			if password != "" && pwdSentAt.IsZero() {
+				// Let Google's password input animation settle briefly
+				time.Sleep(350 * time.Millisecond)
+				typed, err := uia.FocusAndTypeEdit(hwnd, func(ed uiaEditInfo) bool {
+					return ed.IsEnabled && ed.IsPassword
+				}, password, true)
+				if err == nil && typed {
+					pwdSentAt = time.Now()
+					setHint("✓ 已自动填入密码，等待 2FA 或直达 Cloud Shell…")
+				}
+			} else if password == "" {
+				m.mu.Lock()
+				if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+					cur.PausedForCaptcha = true
+					cur.PauseReason = "未配置密码"
+					cur.StepHint = "⚠ 当前窗口未绑定密码，请在浏览器手动输入密码，完成后将自动继续"
+				}
+				m.mu.Unlock()
+			}
+
+		case "google_2fa_select":
+			if totpSecret != "" && select2faSentAt.IsZero() {
+				okClick := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID, uiaHyperlinkControlTypeID, uiaListItemControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(name)
+					return strings.Contains(low, "authenticator") || strings.Contains(low, "身份验证器")
+				})
+				if okClick {
+					select2faSentAt = time.Now()
+					setHint("✓ 已自动选择 Google 身份验证器，等待输入 6 位动态码…")
+				}
+			}
+
+		case "google_totp":
+			if totpSecret != "" && totpSentAt.IsZero() {
+				code, rem, err := generateTOTPNow(totpSecret)
+				if err == nil {
+					if rem <= 2 {
+						setHint("2FA 动态码即将刷新，等待新 30 秒周期后自动填入…")
+						time.Sleep(time.Duration(rem)*time.Second + 350*time.Millisecond)
+						code, _, err = generateTOTPNow(totpSecret)
+					}
+				}
+				if err == nil && code != "" {
+					typed, tErr := uia.FocusAndTypeEdit(hwnd, func(ed uiaEditInfo) bool {
+						ea := strings.ToLower(ed.Automation)
+						return ed.IsEnabled && !ed.IsPassword && (ea == "totppin" || ea == "idvpin" || true)
+					}, code, true)
+					if tErr == nil && typed {
+						totpSentAt = time.Now()
+						setHint(fmt.Sprintf("✓ 已自动填入 2FA 验证码（%s），等待直达 Cloud Shell…", code))
+					}
+				}
+			}
+
+		case "google_interstitial":
+			if interstitialSentAt.IsZero() || time.Since(interstitialSentAt) > 4*time.Second {
+				lowURL := strings.ToLower(snap.URL)
+				if strings.Contains(lowURL, "myaccount.google.com") {
+					_, _ = m.AdvanceStep(sessionID, "cloudshell", true)
+				} else {
+					_ = uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID, uiaHyperlinkControlTypeID}, func(name, _ string) bool {
+						low := strings.ToLower(strings.TrimSpace(name))
+						return low == "not now" || low == "skip" || low == "以后再说" || low == "暂不" || low == "跳过" || low == "cancel" || low == "取消"
+					})
+				}
+				interstitialSentAt = time.Now()
+			}
+
+		case "cloudshell_tos":
+			if cloudShellFirstAt.IsZero() {
+				cloudShellFirstAt = time.Now()
+			}
+			if tosSentAt.IsZero() || time.Since(tosSentAt) > 5*time.Second {
+				_ = uia.CheckDocCheckBox(hwnd, func(name string) bool {
+					low := strings.ToLower(name)
+					return strings.Contains(low, "terms") || strings.Contains(low, "条款") || strings.Contains(low, "agree") || strings.Contains(low, "同意")
+				})
+				time.Sleep(250 * time.Millisecond)
+				okClick := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(name)
+					return strings.Contains(low, "agree and continue") || strings.Contains(low, "同意并继续")
+				})
+				if okClick {
+					tosSentAt = time.Now()
+					setHint("✓ 已自动同意 Google Cloud 服务条款，等待 Cloud Shell 就绪…")
+				}
+			}
+
+		case "cloudshell_ready":
+			if cloudShellFirstAt.IsZero() {
+				cloudShellFirstAt = time.Now()
+			}
+			if cloudShellReadyAt.IsZero() {
+				cloudShellReadyAt = time.Now()
+				setHint("✓ Cloud Shell 已就绪且无验证码拦截，即将自动跳转授权提取 RT…")
+			}
+			if !oauthAdvanced && time.Since(cloudShellReadyAt) >= 2200*time.Millisecond {
+				oauthAdvanced = true
+				_, _ = m.AdvanceStep(sessionID, "oauth", true)
+			}
+
+		case "cloudshell_loading":
+			if cloudShellFirstAt.IsZero() {
+				cloudShellFirstAt = time.Now()
+			}
+			// If Cloud Shell presents a benign "Start Cloud Shell" button (not a verification dialog), click once
+			if startCSButtonAt.IsZero() && time.Since(cloudShellFirstAt) >= 3*time.Second {
+				okStart := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(strings.TrimSpace(name))
+					return low == "start cloud shell" || low == "启动 cloud shell"
+				})
+				if okStart {
+					startCSButtonAt = time.Now()
+					setHint("✓ 已启动 Cloud Shell 面板，正在确认无验证拦截…")
+				}
+			}
+			// If page has cleanly settled on console.cloud.google.com without any CAPTCHA/ToS challenge:
+			// after user finished a CAPTCHA wait 4s; otherwise wait 10s to make sure no delayed verification popup appears.
+			settleWait := 10 * time.Second
+			if wasCaptchaPaused {
+				settleWait = 4 * time.Second
+			}
+			if !oauthAdvanced && snap.HasDocument && time.Since(cloudShellFirstAt) >= settleWait {
+				oauthAdvanced = true
+				setHint("✓ Cloud Shell 已稳定加载且无验证拦截，自动跳转授权提取 RT…")
+				_, _ = m.AdvanceStep(sessionID, "oauth", true)
+			}
+
+		case "oauth_chooser":
+			if oauthChooserSentAt.IsZero() || time.Since(oauthChooserSentAt) > 5*time.Second {
+				time.Sleep(450 * time.Millisecond)
+				targetEmail := strings.ToLower(strings.TrimSpace(email))
+				okPick := uia.InvokeDocElement(hwnd, []int32{uiaHyperlinkControlTypeID, uiaButtonControlTypeID, uiaListItemControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(name)
+					if strings.Contains(low, "use another account") || strings.Contains(low, "使用其他账号") {
+						return false
+					}
+					if targetEmail != "" && strings.Contains(low, targetEmail) {
+						return true
+					}
+					return targetEmail == "" && strings.Contains(low, "@")
+				})
+				if okPick {
+					oauthChooserSentAt = time.Now()
+					setHint("✓ 已自动选择已登录 Google 账号，等待授权确认页…")
+				}
+			}
+
+		case "oauth_consent":
+			if oauthConsentSentAt.IsZero() || time.Since(oauthConsentSentAt) > 5*time.Second {
+				time.Sleep(450 * time.Millisecond)
+				okAllow := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
+					low := strings.ToLower(strings.TrimSpace(name))
+					return low == "continue" || low == "allow" || low == "继续" || low == "允许"
+				})
+				if okAllow {
+					oauthConsentSentAt = time.Now()
+					setHint("✓ 已自动点击确认授权，正在回传授权码并提取 RT/AT…")
+				}
+			}
+		}
+	}
+}
+
+// watchGoogleLoginFallback is a pure window-title fallback used only if COM UIA cannot initialize.
+func (m *SessionManager) watchGoogleLoginFallback(sessionID string) {
+	ticker := time.NewTicker(800 * time.Millisecond)
+	defer ticker.Stop()
+	consecutiveHits := 0
+	for range ticker.C {
+		m.mu.Lock()
+		s, ok := m.sessions[sessionID]
+		if !ok || s.Stage != "login_google" || s.jobHandle == 0 {
+			m.mu.Unlock()
+			return
+		}
+		hJob := s.jobHandle
+		m.mu.Unlock()
+
+		title := getJobBrowserWindowTitle(hJob)
+		if isGoogleLoginCompletedTitle(title) {
+			consecutiveHits++
+			if consecutiveHits >= 2 {
+				if isCloudShellLandingTitle(title) {
+					m.mu.Lock()
+					if cur, exists := m.sessions[sessionID]; exists && cur.Stage == "login_google" {
+						cur.Stage = "verify_cloudshell"
+						cur.LoginDetected = true
+						cur.StepHint = "✓ 已检测到进入 Cloud Shell 验证页！完成页面验证后点下方「跳转授权提取 RT」"
+					}
+					m.mu.Unlock()
+				} else {
+					_, _ = m.AdvanceStep(sessionID, "cloudshell", true)
+				}
+				return
+			}
+		} else {
+			consecutiveHits = 0
+		}
+	}
+}
+
+// AutoFill types stored local-RAM credentials into THIS session's isolated Chrome window using Win32 SendInput
+// (zero CDP, zero browser extensions, zero cloud transmission of passwords/2FA secrets).
+func (m *SessionManager) AutoFill(sessionID, field string, pressEnter bool) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(field))
+	if f != "email" && f != "password" && f != "totp" && f != "auto_login" {
+		return "", fmt.Errorf("非法的自动填充字段（仅允许 email / password / totp / auto_login）")
+	}
+
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok || !isActiveStage(s.Stage) {
+		m.mu.Unlock()
+		return "", fmt.Errorf("会话不存在或已结束")
+	}
+	if s.jobHandle == 0 || !s.AutoOpen {
+		m.mu.Unlock()
+		return "", fmt.Errorf("当前会话未启动受控隔离浏览器，无法自动填充")
+	}
+	if s.Creds == nil {
+		m.mu.Unlock()
+		return "", fmt.Errorf("当前窗口未绑定待填充的邮箱/密码/2FA 信息")
+	}
+	hJob := s.jobHandle
+	email := s.Creds.Email
+	password := s.Creds.Password
+	totpSecret := s.Creds.TOTPSecret
+	m.mu.Unlock()
+
+	fillField := func(matcher func(uiaEditInfo) bool, text string, enter bool) error {
+		hwnd, _ := findJobBrowserWindow(hJob)
+		if hwnd != 0 {
+			if uia, err := newUIASession(); err == nil {
+				okUIA, uErr := uia.FocusAndTypeEdit(hwnd, matcher, text, enter)
+				uia.Close()
+				if uErr == nil && okUIA {
+					return nil
+				}
+			}
+		}
+		return typeIntoSessionWindow(hJob, text, true, enter)
+	}
+
+	typeFreshTOTP := func(enter bool) (string, error) {
+		if totpSecret == "" {
+			return "", fmt.Errorf("当前账号未配置 2FA 密钥")
+		}
+		code, rem, err := generateTOTPNow(totpSecret)
+		if err != nil {
+			return "", err
+		}
+		// Never submit a TOTP code with <= 2 seconds remaining; wait briefly for the fresh 30s code.
+		if rem <= 2 {
+			time.Sleep(time.Duration(rem)*time.Second + 300*time.Millisecond)
+			code, _, err = generateTOTPNow(totpSecret)
+			if err != nil {
+				return "", err
+			}
+		}
+		if err := fillField(func(ed uiaEditInfo) bool {
+			return ed.IsEnabled && !ed.IsPassword
+		}, code, enter); err != nil {
+			return "", err
+		}
+		return code, nil
+	}
+
+	switch f {
+	case "email":
+		if email == "" {
+			return "", fmt.Errorf("未配置邮箱")
+		}
+		if err := fillField(func(ed uiaEditInfo) bool {
+			return ed.IsEnabled && !ed.IsPassword
+		}, email, pressEnter); err != nil {
+			return "", err
+		}
+		return "已自动填入邮箱", nil
+
+	case "password":
+		if password == "" {
+			return "", fmt.Errorf("未配置密码")
+		}
+		if err := fillField(func(ed uiaEditInfo) bool {
+			return ed.IsEnabled && ed.IsPassword
+		}, password, pressEnter); err != nil {
+			return "", err
+		}
+		return "已自动填入密码", nil
+
+	case "totp":
+		code, err := typeFreshTOTP(pressEnter)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已自动填入 2FA 验证码（%s）", code), nil
+
+	case "auto_login":
+		if email == "" || password == "" {
+			return "", fmt.Errorf("一键自动登录至少需要邮箱和密码")
+		}
+		if err := fillField(func(ed uiaEditInfo) bool {
+			return ed.IsEnabled && !ed.IsPassword
+		}, email, true); err != nil {
+			return "", err
+		}
+		time.Sleep(2400 * time.Millisecond)
+		// Abort password typing if session already closed or already landed on Cloud Shell
+		if isGoogleLoginCompletedTitle(getJobBrowserWindowTitle(hJob)) {
+			return "已登录完成，跳过后续填充", nil
+		}
+		if err := fillField(func(ed uiaEditInfo) bool {
+			return ed.IsEnabled && ed.IsPassword
+		}, password, true); err != nil {
+			return "", err
+		}
+		if totpSecret != "" {
+			time.Sleep(2800 * time.Millisecond)
+			if !isGoogleLoginCompletedTitle(getJobBrowserWindowTitle(hJob)) {
+				code, err := typeFreshTOTP(true)
+				if err != nil {
+					return "已填入邮箱与密码（2FA 填入失败：" + err.Error() + "）", nil
+				}
+				return fmt.Sprintf("已依次自动填入邮箱 → 密码 → 2FA（%s）", code), nil
+			}
+		}
+		return "已依次自动填入邮箱 → 密码", nil
+	}
+	return "", fmt.Errorf("未知操作")
+}
+
+// AdvanceStep moves an active guided session to Step 2 (hardcoded Cloud Shell Verify URL) or Step 3 (validated OAuth URL).
+// Arbitrary URLs are NEVER accepted — only hardcoded official Google endpoints or the session's pre-validated AuthURL.
+func (m *SessionManager) AdvanceStep(sessionID, target string, autoTriggered bool) (*SessionView, error) {
+	t := strings.ToLower(strings.TrimSpace(target))
+	if t != "cloudshell" && t != "oauth" && t != "login" {
+		return nil, fmt.Errorf("非法的流程步骤目标（仅允许 login / cloudshell / oauth）")
+	}
+
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("会话不存在或已回收")
+	}
+	if !isActiveStage(s.Stage) || s.Stage == "prepared" || s.Stage == "code_received" || s.Stage == "extracting" || s.Stage == "verifying" {
+		st := s.Stage
+		m.mu.Unlock()
+		return nil, fmt.Errorf("当前会话状态（%s）不可切换步骤", st)
+	}
+	// If auto-triggered after user already manually advanced past the expected stage, do not regress stage.
+	if autoTriggered {
+		if t == "cloudshell" && s.Stage != "login_google" {
+			v := m.toViewLocked(s)
+			m.mu.Unlock()
+			return &v, nil
+		}
+		if t == "oauth" && s.Stage != "verify_cloudshell" && s.Stage != "login_google" {
+			v := m.toViewLocked(s)
+			m.mu.Unlock()
+			return &v, nil
+		}
+	}
+	s.PausedForCaptcha = false
+	s.PauseReason = ""
+
+	var openURL string
+	switch t {
+	case "login":
+		openURL = GoogleLoginURL
+		s.Stage = "login_google"
+		s.StepHint = "第 1 步：请先在浏览器完成 Google 账号登录，登录完成后将自动打开 Cloud Shell 验证页"
+	case "cloudshell":
+		openURL = CloudShellVerifyURL
+		s.Stage = "verify_cloudshell"
+		s.LoginDetected = true
+		if autoTriggered {
+			s.StepHint = "✓ 已自动检测到谷歌登录完成！已打开 Cloud Shell 验证页，请点击页面验证；完成后点下方「跳转授权提取 RT」"
+		} else {
+			s.StepHint = "第 2 步：已打开 Cloud Shell 验证页，请点击页面完成验证；完成后点下方「跳转授权提取 RT」"
+		}
+	case "oauth":
+		if s.AuthURL == "" {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("会话缺少有效的 OAuth 授权地址")
+		}
+		openURL = s.AuthURL
+		s.Stage = "waiting"
+		s.LoginDetected = true
+		s.StepHint = "第 3 步：已打开 Antigravity 授权页，直接选择已登录账号点击「继续/允许」即可自动捕获并提取 RT/AT"
+	}
+
+	profileDir := s.ProfileDir
+	px := s.ActiveProxy
+	slot := s.Slot
+	hJob := s.jobHandle
+	autoOpen := s.AutoOpen
+	m.mu.Unlock()
+
+	if autoOpen {
+		res, nextJob := openURLInBrowserJob(openURL, px, profileDir, slot, hJob)
+		m.mu.Lock()
+		if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+			cur.Browser = res
+			cur.jobHandle = nextJob
+			v := m.toViewLocked(cur)
+			m.mu.Unlock()
+			return &v, nil
+		}
+		m.mu.Unlock()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, exists := m.sessions[sessionID]
+	if !exists {
+		return nil, fmt.Errorf("会话已结束")
+	}
+	v := m.toViewLocked(cur)
+	return &v, nil
+}
+
+func (m *SessionManager) UpdateStage(sessionID, stage string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || !isActiveStage(s.Stage) {
+		return false
+	}
+	if stage == "extracting" || stage == "verifying" {
+		s.Stage = stage
+		// Immediately wipe captured OAuth code from memory once console has picked it up for extraction!
+		s.Code = ""
+		return true
+	}
+	return false
+}
+
+func (m *SessionManager) Finish(sessionID string, keepProfile bool) (bool, string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return false, "会话不存在"
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	now := time.Now()
+	if isActiveStage(s.Stage) {
+		s.Stage = "done"
+	}
+	s.Code = ""
+	s.PKCEVerifier = ""
+	if s.Creds != nil {
+		s.Creds.Wipe()
+		s.Creds = nil
+	}
+	s.FinishedAt = &now
+	srv := s.server
+	s.server = nil
+	ln := s.listener
+	s.listener = nil
+	fwd := s.proxyForwarder
+	s.proxyForwarder = nil
+	hJob := s.jobHandle
+	s.jobHandle = 0
+	profileDir := s.ProfileDir
+	delete(m.reservedPort, s.Port)
+	m.mu.Unlock()
+
+	if fwd != nil {
+		fwd.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	terminateBrowserJob(hJob)
+	if !keepProfile {
+		_ = removeProfileDir(profileDir)
+	}
+	return true, ""
+}
+
+func (m *SessionManager) Cancel(sessionID string) bool {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	now := time.Now()
+	s.Stage = "cancelled"
+	s.Code = ""
+	s.PKCEVerifier = ""
+	if s.Creds != nil {
+		s.Creds.Wipe()
+		s.Creds = nil
+	}
+	s.FinishedAt = &now
+	srv := s.server
+	s.server = nil
+	ln := s.listener
+	s.listener = nil
+	fwd := s.proxyForwarder
+	s.proxyForwarder = nil
+	hJob := s.jobHandle
+	s.jobHandle = 0
+	profileDir := s.ProfileDir
+	delete(m.reservedPort, s.Port)
+	m.mu.Unlock()
+
+	if fwd != nil {
+		fwd.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	terminateBrowserJob(hJob)
+	_ = removeProfileDir(profileDir)
+	return true
+}
+
+func (m *SessionManager) ShutdownAll() {
+	m.mu.Lock()
+	var activeIDs []string
+	for id, s := range m.sessions {
+		if isActiveStage(s.Stage) {
+			activeIDs = append(activeIDs, id)
+		}
+	}
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, id := range activeIDs {
+		wg.Add(1)
+		go func(sid string) {
+			defer wg.Done()
+			m.Cancel(sid)
+		}(id)
+	}
+	wg.Wait()
+}
+
+func (m *SessionManager) Destroy(sessionID string) (bool, string) {
+	if !validSessionIDRe.MatchString(sessionID) {
+		return false, "非法 session_id，拒绝销毁"
+	}
+	targetDir := filepath.Join(m.rootDir, sessionID)
+	if filepath.Clean(targetDir) == filepath.Clean(m.rootDir) {
+		return false, "拒绝删除根目录"
+	}
+
+	var hJob syscall.Handle
+	var ln net.Listener
+	var fwd *sessionProxyForwarder
+	m.mu.Lock()
+	if s, ok := m.sessions[sessionID]; ok {
+		hJob = s.jobHandle
+		s.jobHandle = 0
+		ln = s.listener
+		s.listener = nil
+		fwd = s.proxyForwarder
+		s.proxyForwarder = nil
+		if s.timer != nil {
+			s.timer.Stop()
+			s.timer = nil
+		}
+		if isActiveStage(s.Stage) {
+			s.Stage = "cancelled"
+			now := time.Now()
+			s.FinishedAt = &now
+		}
+		s.Code = ""
+		if s.Creds != nil {
+			s.Creds.Wipe()
+			s.Creds = nil
+		}
+		if s.server != nil {
+			srv := s.server
+			s.server = nil
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = srv.Shutdown(ctx)
+				cancel()
+			}()
+		}
+		delete(m.reservedPort, s.Port)
+	}
+	m.mu.Unlock()
+
+	if fwd != nil {
+		fwd.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	terminateBrowserJob(hJob)
+	removed := removeProfileDir(targetDir)
+	return removed, targetDir
+}
+
+func (m *SessionManager) List() ([]SessionView, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SessionView, 0, len(m.sessions))
+	active := 0
+	for _, s := range m.sessions {
+		v := m.toViewLocked(s)
+		if v.Active {
+			active++
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out, active
+}
+
+// ---------- Standalone Local Mode (Open Source Unrestricted) ----------
+
+type LocalStartSessionReq struct {
+	Note            string `json:"note"`
+	TierTag         string `json:"tier_tag"`
+	AutoOpen        *bool  `json:"auto_open"`
+	AutoPilot       *bool  `json:"auto_pilot"`
+	FlowMode        string `json:"flow_mode"`
+	VerifyMode      string `json:"verify_mode"`
+	UseProxy        *bool  `json:"use_proxy"`
+	DirectProxy     string `json:"direct_proxy"` // Optional direct custom proxy IP: ip:port / ip:port:user:pass / http://... / socks5://...
+	AccountEmail    string `json:"account_email"`
+	AccountPassword string `json:"account_password"`
+	AccountTOTP     string `json:"account_totp"`
+}
+
+type localOAuthCompleteParams struct {
+	SessionID     string
+	Code          string
+	Port          int
+	PKCEVerifier  string
+	VerifyMode    string
+	ActiveProxy   string
+	Note          string
+	TierTag       string
+	ProxyIP       string
+	ProxyCountry  string
+	ProxyRegion   string
+	FallbackEmail string
+}
+
+func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionView, error) {
+	if m.vault == nil {
+		return nil, fmt.Errorf("本地加密库未初始化")
+	}
+	if cid, csec := getActiveOAuthClient(); cid == "" || csec == "" {
+		return nil, fmt.Errorf("请先在页面上方「⚙ OAuth 客户端配置」或环境变量 AG_OAUTH_CLIENT_ID / AG_OAUTH_CLIENT_SECRET 中填写 Google OAuth Client ID 与 Secret")
+	}
+	autoOpen := true
+	if req.AutoOpen != nil {
+		autoOpen = *req.AutoOpen
+	}
+	autoPilot := true
+	if req.AutoPilot != nil {
+		autoPilot = *req.AutoPilot
+	}
+	useProxy := true
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
+	}
+	verifyMode := strings.ToLower(strings.TrimSpace(req.VerifyMode))
+	if verifyMode != "fast" && verifyMode != "skip" && verifyMode != "full" {
+		verifyMode = "fast"
+	}
+	note := strings.TrimSpace(req.Note)
+	if len(note) > 120 {
+		note = note[:120]
+	}
+	tierTag := strings.TrimSpace(req.TierTag)
+	if len(tierTag) > 32 {
+		tierTag = tierTag[:32]
+	}
+	var creds *SessionCredentials
+	if req.AccountEmail != "" || req.AccountPassword != "" || req.AccountTOTP != "" {
+		creds = &SessionCredentials{
+			Email:      req.AccountEmail,
+			Password:   req.AccountPassword,
+			TOTPSecret: req.AccountTOTP,
+		}
+	}
+
+	prep, _, err := m.Prepare(autoOpen, note, tierTag, creds)
+	if err != nil {
+		return nil, err
+	}
+
+	var upstreamProxy *UpstreamProxySpec
+	directRaw := strings.TrimSpace(req.DirectProxy)
+	if directRaw != "" {
+		spec, pErr := parseDirectProxySpec(directRaw)
+		if pErr != nil {
+			m.Cancel(prep.ID)
+			return nil, fmt.Errorf("直连代理 IP 格式错误：%v", pErr)
+		}
+		// Quick non-blocking exit-IP probe (5s); even if ipinfo.io is blocked, still launch Chrome through the user's direct proxy!
+		pr := probeCustomProxyLocal(spec, m.defaultProxy, 5*time.Second)
+		if pr.OK && pr.ExitIP != "" {
+			spec.ExitIP = pr.ExitIP
+			spec.CountryCode = pr.CountryCode
+			spec.Region = pr.Region
+			spec.Org = pr.Org
+			_, _, _ = m.vault.ReserveUniqueExitIP(UsedProxyIPRecord{
+				ExitIP:       pr.ExitIP,
+				ProxySlot:    spec.Slot,
+				CountryCode:  pr.CountryCode,
+				Region:       pr.Region,
+				Org:          pr.Org,
+				SessionID:    prep.ID,
+				AccountEmail: req.AccountEmail,
+			})
+		} else {
+			spec.ExitIP = spec.Host
+			spec.CountryCode = "DIRECT"
+			spec.Region = fmt.Sprintf("直连 %s 代理", strings.ToUpper(spec.Scheme))
+		}
+		upstreamProxy = spec
+	} else if useProxy {
+		alloc := allocateSessionProxyLocal(m.vault, prep.ID, req.AccountEmail, m.defaultProxy, true)
+		if alloc.Enabled && !alloc.OK {
+			m.Cancel(prep.ID)
+			return nil, fmt.Errorf("%s", alloc.Error)
+		}
+		if alloc.Enabled && alloc.OK {
+			upstreamProxy = alloc.Proxy
+		}
+	}
+
+	verifier, challenge, state := generatePKCELocal()
+	authURL := buildAntigravityAuthURL(prep.Port, state, challenge)
+
+	m.mu.Lock()
+	if s, ok := m.sessions[prep.ID]; ok {
+		s.PKCEVerifier = verifier
+		s.VerifyMode = verifyMode
+	}
+	m.mu.Unlock()
+
+	view, err := m.Launch(prep.ID, authURL, autoOpen, "", req.FlowMode, autoPilot, upstreamProxy)
+	if err != nil {
+		m.Cancel(prep.ID)
+		return nil, err
+	}
+	return view, nil
+}
+
+func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
+	exchangeProxy := p.ActiveProxy
+	res := exchangeAntigravityCodeLocal(p.Code, p.Port, p.PKCEVerifier, exchangeProxy)
+	if !res.OK && exchangeProxy != m.defaultProxy {
+		// Fallback to default local proxy/direct if the residential tunnel dropped mid-exchange
+		res = exchangeAntigravityCodeLocal(p.Code, p.Port, p.PKCEVerifier, m.defaultProxy)
+		if res.OK {
+			exchangeProxy = m.defaultProxy
+		}
+	}
+	if !res.OK {
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			now := time.Now()
+			cur.Stage = "error"
+			cur.Error = res.Error
+			cur.ResultText = "✗ " + res.Error
+			cur.FinishedAt = &now
+		}
+		m.mu.Unlock()
+		m.Destroy(p.SessionID)
+		return
+	}
+
+	email := strings.TrimSpace(res.Email)
+	if email == "" {
+		email = strings.TrimSpace(p.FallbackEmail)
+	}
+	if email == "" {
+		email = "antigravity.user@gmail.com"
+	}
+
+	acct, err := m.vault.UpsertAccount(LocalOAuthAccount{
+		GoogleSub:      res.GoogleSub,
+		Email:          email,
+		DisplayName:    res.DisplayName,
+		Scopes:         res.Scopes,
+		RefreshToken:   res.RefreshToken,
+		Note:           p.Note,
+		TierTag:        p.TierTag,
+		BrowserSession: p.SessionID,
+		ProxyIP:        p.ProxyIP,
+		ProxyCountry:   p.ProxyCountry,
+		ProxyRegion:    p.ProxyRegion,
+	})
+	if err != nil {
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			now := time.Now()
+			cur.Stage = "error"
+			cur.Error = "本地加密库写入失败: " + err.Error()
+			cur.ResultText = "✗ " + cur.Error
+			cur.FinishedAt = &now
+		}
+		m.mu.Unlock()
+		m.Destroy(p.SessionID)
+		return
+	}
+
+	if p.ProxyIP != "" {
+		m.vault.BindProxyIPToAccount(p.ProxyIP, p.SessionID, acct.ID, acct.Email)
+	}
+
+	if p.VerifyMode == "skip" {
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			cur.ResultText = fmt.Sprintf("✓ %s · RT/AT 已秒入本地加密库（跳过验模型）", acct.Email)
+			cur.StepHint = cur.ResultText
+		}
+		m.mu.Unlock()
+		m.Finish(p.SessionID, false)
+		return
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.sessions[p.SessionID]; ok && isActiveStage(cur.Stage) {
+		cur.Stage = "verifying"
+		if p.VerifyMode == "full" {
+			cur.StepHint = fmt.Sprintf("✓ %s 已提取 RT/AT，正在全量检测 29 个模型可用性…", acct.Email)
+		} else {
+			cur.StepHint = fmt.Sprintf("✓ %s 已提取 RT/AT，正在极速探活核心模型（约 3 秒）…", acct.Email)
+		}
+	}
+	m.mu.Unlock()
+
+	vRes := agVerifyModelsLocal(res.RefreshToken, nil, p.VerifyMode, exchangeProxy)
+	if !vRes.OK && exchangeProxy != m.defaultProxy {
+		vRes = agVerifyModelsLocal(res.RefreshToken, nil, p.VerifyMode, m.defaultProxy)
+	}
+	if !vRes.OK {
+		errTxt := vRes.Error
+		if errTxt == "" {
+			errTxt = "模型验证请求失败"
+		}
+		_, _ = m.vault.UpdateAccount(acct.ID, map[string]string{
+			"status":     "error",
+			"last_error": errTxt,
+		})
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			now := time.Now()
+			cur.Stage = "error"
+			cur.Error = errTxt
+			cur.ResultText = fmt.Sprintf("✗ %s · %s", acct.Email, errTxt)
+			cur.FinishedAt = &now
+		}
+		m.mu.Unlock()
+		m.Destroy(p.SessionID)
+		return
+	}
+
+	_ = m.vault.AddModelVerification(acct.ID, LocalModelVerification{
+		ID:         randomHexID("mv_", 5),
+		At:         vRes.At,
+		DurationMs: vRes.DurationMs,
+		Tested:     vRes.Tested,
+		Usable:     vRes.Usable,
+		FastMode:   vRes.FastMode,
+		Results:    vRes.Results,
+	})
+
+	if vRes.Usable == 0 {
+		detail := vRes.PreconditionDetail
+		if detail == "" {
+			detail = fmt.Sprintf("模型探活 0/%d 可用，该账号未通过 Antigravity 模型调用校验", vRes.Tested)
+		}
+		_, _ = m.vault.UpdateAccount(acct.ID, map[string]string{
+			"status":     "error",
+			"last_error": detail,
+		})
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			now := time.Now()
+			cur.Stage = "error"
+			cur.Error = detail
+			cur.ResultText = fmt.Sprintf("✗ %s · 0/%d 模型可用（已保存诊断记录）", acct.Email, vRes.Tested)
+			cur.FinishedAt = &now
+		}
+		m.mu.Unlock()
+		m.Destroy(p.SessionID)
+		return
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.sessions[p.SessionID]; ok {
+		modeStr := "全量验活"
+		if vRes.FastMode {
+			modeStr = "极速探活"
+		}
+		cur.ResultText = fmt.Sprintf("✓ %s · %s %d/%d 可用（已入本地加密库）", acct.Email, modeStr, vRes.Usable, vRes.Tested)
+		cur.StepHint = cur.ResultText
+	}
+	m.mu.Unlock()
+	m.Finish(p.SessionID, false)
+}

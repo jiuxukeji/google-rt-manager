@@ -1,0 +1,808 @@
+//go:build windows
+
+package main
+
+import (
+	"bufio"
+	"encoding/base64"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestIsGoogleLoginCompletedTitle(t *testing.T) {
+	shouldReject := []string{
+		"",
+		"新标签页 - Google Chrome",
+		"New Tab - Google Chrome",
+		"登录 - Google 账号 - Google Chrome",
+		"Sign in - Google Accounts - Google Chrome",
+		"选择账号 - Google 账号 - Google Chrome",
+		"Choose an account - Google Accounts - Google Chrome",
+		"两步验证 - Google 账号 - Google Chrome",
+		"2-Step Verification - Google Chrome",
+		"Verify it's you - Google Account - Google Chrome",
+		"验证您的身份 - Google 账号 - Google Chrome",
+		"accounts.google.com - Google Chrome",
+	}
+	for _, s := range shouldReject {
+		if isGoogleLoginCompletedTitle(s) {
+			t.Errorf("expected FALSE for pre-login title %q, got true", s)
+		}
+	}
+
+	shouldAccept := []string{
+		"Google Cloud console - Google Chrome",
+		"Google Cloud 控制台 - Google Chrome",
+		"Cloud Shell - Google Chrome",
+		"Google 账号 - Google Chrome",
+		"首页 - Google 账号 - Google Chrome",
+		"Google 帐户 - Microsoft Edge",
+		"Google Account - Google Chrome",
+		"Home - Google Account - Google Chrome",
+		"myaccount.google.com - Google Chrome",
+	}
+	for _, s := range shouldAccept {
+		if !isGoogleLoginCompletedTitle(s) {
+			t.Errorf("expected TRUE for post-login title %q, got false", s)
+		}
+	}
+}
+
+func TestRFC6238TOTP(t *testing.T) {
+	// Official RFC 6238 SHA-1 test vector ("12345678901234567890" in Base32)
+	secret := "GEZD GN BV GY3T QOJQ GEZD GNBV GY3T QOJQ"
+	c1, r1, err := generateTOTPAt(secret, 59)
+	if err != nil {
+		t.Fatalf("generateTOTPAt(59) failed: %v", err)
+	}
+	if c1 != "287082" || r1 != 1 {
+		t.Fatalf("RFC 6238 vector t=59 mismatch: got code=%s rem=%d, want 287082 / 1", c1, r1)
+	}
+	c2, r2, err := generateTOTPAt(secret, 1111111109)
+	if err != nil {
+		t.Fatalf("generateTOTPAt(1111111109) failed: %v", err)
+	}
+	// 1111111109 % 30 == 29 -> 1 second remaining in current 30s window
+	if c2 != "081804" || r2 != 1 {
+		t.Fatalf("RFC 6238 vector t=1111111109 mismatch: got code=%s rem=%d, want 081804 / 1", c2, r2)
+	}
+	c3, r3, err := generateTOTPAt(secret, 1234567890)
+	if err != nil {
+		t.Fatalf("generateTOTPAt(1234567890) failed: %v", err)
+	}
+	// 1234567890 % 30 == 0 -> 30 seconds remaining; RFC 6238 8-digit 89005924 -> 6-digit 005924
+	if c3 != "005924" || r3 != 30 {
+		t.Fatalf("RFC 6238 vector t=1234567890 mismatch: got code=%s rem=%d, want 005924 / 30", c3, r3)
+	}
+}
+
+func TestWinInputSizeAMD64(t *testing.T) {
+	if got := unsafe.Sizeof(winInput{}); got != 40 {
+		t.Fatalf("sizeof(winInput) on windows/amd64 MUST be 40 bytes for user32!SendInput, got %d", got)
+	}
+}
+
+func TestClassifyGooglePageAndCaptchaPause(t *testing.T) {
+	cases := []struct {
+		name      string
+		snap      pageSnapshot
+		hasTOTP   bool
+		wantState string
+	}{
+		{
+			name: "Email identifier page",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/v3/signin/identifier?service=cloudconsole",
+				HasDocument: true,
+				Edits:       []uiaEditInfo{{Name: "电子邮件地址", Automation: "identifierId", IsEnabled: true}},
+			},
+			hasTOTP:   true,
+			wantState: "google_email",
+		},
+		{
+			name: "Inline CAPTCHA on identifier page MUST pause",
+			snap: pageSnapshot{
+				URL:          "https://accounts.google.com/v3/signin/identifier?service=cloudconsole",
+				HasDocument:  true,
+				Edits:        []uiaEditInfo{{Name: "输入您听到或看到的文字", Automation: "ca", IsEnabled: true}},
+				AllTextLower: "登录 输入您听到或看到的文字",
+			},
+			hasTOTP:   true,
+			wantState: "captcha",
+		},
+		{
+			name: "reCAPTCHA URL MUST pause",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+				HasDocument: true,
+			},
+			hasTOTP:   true,
+			wantState: "captcha",
+		},
+		{
+			name: "Password challenge page",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/v3/signin/challenge/pwd?TL=abc",
+				HasDocument: true,
+				Edits:       []uiaEditInfo{{Name: "输入您的密码", IsPassword: true, IsEnabled: true}},
+			},
+			hasTOTP:   true,
+			wantState: "google_password",
+		},
+		{
+			name: "Wrong password error MUST pause",
+			snap: pageSnapshot{
+				URL:          "https://accounts.google.com/v3/signin/challenge/pwd?TL=abc",
+				HasDocument:  true,
+				Edits:        []uiaEditInfo{{Name: "输入您的密码", IsPassword: true, IsEnabled: true}},
+				AllTextLower: "wrong password. try again or click forgot password",
+			},
+			hasTOTP:   true,
+			wantState: "captcha",
+		},
+		{
+			name: "TOTP page WITH secret auto-fills",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/v3/signin/challenge/totp?TL=abc",
+				HasDocument: true,
+				Edits:       []uiaEditInfo{{Automation: "totpPin", IsEnabled: true}},
+			},
+			hasTOTP:   true,
+			wantState: "google_totp",
+		},
+		{
+			name: "TOTP page WITHOUT secret pauses for user",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/v3/signin/challenge/totp?TL=abc",
+				HasDocument: true,
+			},
+			hasTOTP:   false,
+			wantState: "captcha",
+		},
+		{
+			name: "Cloud Shell verification challenge MUST pause",
+			snap: pageSnapshot{
+				URL:          "https://console.cloud.google.com/welcome/new?cloudshell=true",
+				HasDocument:  true,
+				AllTextLower: "google cloud console verify your identity recaptcha",
+			},
+			hasTOTP:   true,
+			wantState: "captcha",
+		},
+		{
+			name: "Cloud Shell Terms of Service modal",
+			snap: pageSnapshot{
+				URL:         "https://console.cloud.google.com/welcome/new?cloudshell=true",
+				HasDocument: true,
+				Buttons:     []uiaButtonInfo{{Name: "同意并继续", IsEnabled: true}},
+			},
+			hasTOTP:   true,
+			wantState: "cloudshell_tos",
+		},
+		{
+			name: "Cloud Shell ready without challenge",
+			snap: pageSnapshot{
+				URL:          "https://console.cloud.google.com/welcome/new?cloudshell=true",
+				HasDocument:  true,
+				AllTextLower: "google cloud console welcome to cloud shell open editor",
+			},
+			hasTOTP:   true,
+			wantState: "cloudshell_ready",
+		},
+		{
+			name: "OAuth Account Chooser",
+			snap: pageSnapshot{
+				URL:          "https://accounts.google.com/o/oauth2/v2/auth/oauthchooseaccount?client_id=123",
+				HasDocument:  true,
+				AllTextLower: "选择一个账号 alice@gmail.com 使用其他账号",
+			},
+			hasTOTP:   true,
+			wantState: "oauth_chooser",
+		},
+		{
+			name: "OAuth Consent Continue button",
+			snap: pageSnapshot{
+				URL:         "https://accounts.google.com/signin/oauth/consent?client_id=123",
+				HasDocument: true,
+				Buttons:     []uiaButtonInfo{{Name: "取消", IsEnabled: true}, {Name: "继续", IsEnabled: true}},
+			},
+			hasTOTP:   true,
+			wantState: "oauth_consent",
+		},
+	}
+
+	for _, tc := range cases {
+		got, _ := classifyGooglePage(&tc.snap, tc.hasTOTP)
+		if got != tc.wantState {
+			t.Errorf("[%s] classifyGooglePage() = %q, want %q", tc.name, got, tc.wantState)
+		}
+	}
+}
+
+func TestLiveChromeUIAPipeline(t *testing.T) {
+	if os.Getenv("KP_LIVE_UIA") != "1" {
+		t.Skip("set KP_LIVE_UIA=1 to run live Chrome UIA E2E test")
+	}
+	var gotEmail, gotPwd, gotTotp string
+	var gotConsent bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/step1":
+			if r.Method == "POST" {
+				_ = r.ParseForm()
+				gotEmail = r.FormValue("email")
+				t.Logf("HTTP POST /step1 email=%q", gotEmail)
+				http.Redirect(w, r, "/step2", http.StatusSeeOther)
+				return
+			}
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Step 1 Email</title></head><body><form method="POST"><input id="identifierId" name="email" type="email" aria-label="电子邮件地址"><button type="submit">下一步</button></form></body></html>`))
+		case "/step2":
+			if r.Method == "POST" {
+				_ = r.ParseForm()
+				gotPwd = r.FormValue("pwd")
+				t.Logf("HTTP POST /step2 pwd=%q", gotPwd)
+				http.Redirect(w, r, "/step3", http.StatusSeeOther)
+				return
+			}
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Step 2 Password</title></head><body><form method="POST"><input id="pwd" name="pwd" type="password" aria-label="输入您的密码"><button type="submit">下一步</button></form></body></html>`))
+		case "/step3":
+			if r.Method == "POST" {
+				_ = r.ParseForm()
+				gotTotp = r.FormValue("totp")
+				t.Logf("HTTP POST /step3 totp=%q", gotTotp)
+				http.Redirect(w, r, "/step4", http.StatusSeeOther)
+				return
+			}
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Step 3 TOTP</title></head><body><form method="POST"><input id="totpPin" name="totp" type="text" aria-label="输入验证码"><button type="submit">下一步</button></form></body></html>`))
+		case "/step4":
+			t.Logf("HTTP GET /step4")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Step 4 Consent</title></head><body><button onclick="fetch('/done').then(()=>document.title='ALL_DONE')">继续</button></body></html>`))
+		case "/done":
+			t.Logf("HTTP GET /done")
+			gotConsent = true
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer ts.Close()
+
+	prof := filepath.Join(os.TempDir(), "kp-live-uia-e2e")
+	_ = os.RemoveAll(prof)
+	defer removeProfileDir(prof)
+
+	res, hJob := launchIsolatedBrowser(ts.URL+"/step1", "", prof, 0)
+	if !res.Launched || hJob == 0 {
+		t.Fatalf("Chrome launch failed: %+v", res)
+	}
+	defer terminateBrowserJob(hJob)
+
+	uia, err := newUIASession()
+	if err != nil {
+		t.Fatalf("newUIASession failed: %v", err)
+	}
+	defer uia.Close()
+
+	secret := "JBSWY3DPEHPK3PXP"
+	wantEmail := "autotest.v26@gmail.com"
+	wantPwd := "P@ssW0rd#2026!"
+	var expectedTotp string
+
+	tStart := time.Now()
+	deadline := time.Now().Add(25 * time.Second)
+	var step1Done, step2Done, step3Done, step4Done bool
+	ticks := 0
+	for time.Now().Before(deadline) && !gotConsent {
+		time.Sleep(300 * time.Millisecond)
+		ticks++
+		hwnd, title := findJobBrowserWindow(hJob)
+		if hwnd == 0 {
+			continue
+		}
+		tA := time.Now()
+		snap := uia.InspectWindow(hwnd, title)
+		tInsp := time.Since(tA)
+		t.Logf("[+%v] tick %d (insp=%v): title=%q hasDoc=%v url=%q", time.Since(tStart).Round(time.Millisecond), ticks, tInsp.Round(time.Millisecond), title, snap.HasDocument, snap.URL)
+		if snap == nil || !snap.HasDocument {
+			continue
+		}
+		u := snap.URL
+		if strings.HasSuffix(u, "/step1") && !step1Done {
+			tB := time.Now()
+			ok, err := uia.FocusAndTypeEdit(hwnd, func(e uiaEditInfo) bool { return e.Automation == "identifierId" }, wantEmail, true)
+			t.Logf("[+%v] step1 FocusAndTypeEdit (%v): ok=%v err=%v", time.Since(tStart).Round(time.Millisecond), time.Since(tB).Round(time.Millisecond), ok, err)
+			if err == nil && ok {
+				step1Done = true
+			}
+		} else if strings.HasSuffix(u, "/step2") && !step2Done {
+			tB := time.Now()
+			ok, err := uia.FocusAndTypeEdit(hwnd, func(e uiaEditInfo) bool { return e.IsPassword }, wantPwd, true)
+			t.Logf("[+%v] step2 FocusAndTypeEdit (%v): ok=%v err=%v", time.Since(tStart).Round(time.Millisecond), time.Since(tB).Round(time.Millisecond), ok, err)
+			if err == nil && ok {
+				step2Done = true
+			}
+		} else if strings.HasSuffix(u, "/step3") && !step3Done {
+			code, _, _ := generateTOTPNow(secret)
+			expectedTotp = code
+			tB := time.Now()
+			ok, err := uia.FocusAndTypeEdit(hwnd, func(e uiaEditInfo) bool { return e.Automation == "totpPin" }, code, true)
+			t.Logf("[+%v] step3 FocusAndTypeEdit (%v): ok=%v err=%v", time.Since(tStart).Round(time.Millisecond), time.Since(tB).Round(time.Millisecond), ok, err)
+			if err == nil && ok {
+				step3Done = true
+			}
+		} else if strings.HasSuffix(u, "/step4") && !step4Done {
+			tB := time.Now()
+			ok := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool { return name == "继续" })
+			t.Logf("[+%v] step4 Invoke (%v): ok=%v", time.Since(tStart).Round(time.Millisecond), time.Since(tB).Round(time.Millisecond), ok)
+			if ok {
+				step4Done = true
+			}
+		}
+	}
+
+	if gotEmail != wantEmail {
+		t.Fatalf("email mismatch: got %q want %q", gotEmail, wantEmail)
+	}
+	if gotPwd != wantPwd {
+		t.Fatalf("password mismatch: got %q want %q", gotPwd, wantPwd)
+	}
+	if gotTotp != expectedTotp || len(gotTotp) != 6 {
+		t.Fatalf("totp mismatch: got %q want %q", gotTotp, expectedTotp)
+	}
+	if !gotConsent {
+		t.Fatalf("consent button Invoke() did not fire!")
+	}
+	t.Logf("LIVE CHROME UIA E2E PASSED: email=%q pwd_len=%d totp=%q consent=%v", gotEmail, len(gotPwd), gotTotp, gotConsent)
+}
+
+func TestValidateUpstreamProxySpec(t *testing.T) {
+	good := []*UpstreamProxySpec{
+		{Provider: "webshare", Host: "p.webshare.io", Port: 80, Username: "usr-US-1", Password: "pwd", CountryCode: "US"},
+		{Provider: "webshare", Host: "198.51.100.42", Port: 6123, Username: "usr", Password: "pwd", CountryCode: "US"},
+	}
+	for _, g := range good {
+		if err := validateUpstreamProxySpec(g); err != nil {
+			t.Errorf("expected valid upstream proxy %+v, got err=%v", g, err)
+		}
+	}
+	bad := []*UpstreamProxySpec{
+		{Provider: "evil", Host: "p.webshare.io", Port: 80, Username: "u", Password: "p"},
+		{Provider: "webshare", Host: "evil.example", Port: 80, Username: "u", Password: "p"},
+		{Provider: "webshare", Host: "127.0.0.1", Port: 8080, Username: "u", Password: "p"},
+		{Provider: "webshare", Host: "169.254.169.254", Port: 80, Username: "u", Password: "p"},
+		{Provider: "webshare", Host: "10.0.0.5", Port: 8080, Username: "u", Password: "p"},
+		{Provider: "webshare", Host: "p.webshare.io", Port: 80, Username: "u", Password: "p", CountryCode: "DE"},
+		{Provider: "webshare", Host: "p.webshare.io", Port: 80, Username: "u\r\nX: y", Password: "p"},
+	}
+	for _, b := range bad {
+		if err := validateUpstreamProxySpec(b); err == nil {
+			t.Errorf("expected rejection for invalid upstream proxy %+v, got nil", b)
+		}
+	}
+}
+
+func TestSessionProxyForwarderInjectsAuth(t *testing.T) {
+	// Mock upstream HTTP proxy verifying Proxy-Authorization header on CONNECT tunnel
+	var gotAuth string
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock upstream: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		c, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		gotAuth = req.Header.Get("Proxy-Authorization")
+		_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nPING_OK"))
+	}()
+
+	// Construct forwarder pointing directly to our local mock upstream (bypassing public-IP check in unit test)
+	localLn, err := listenLoopbackExclusive(0)
+	if err != nil {
+		t.Fatalf("listen local fwd: %v", err)
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user-US-7:secret99"))
+	fwd := &sessionProxyForwarder{
+		ln:           localLn,
+		localAddr:    localLn.Addr().String(),
+		upstreamAddr: upLn.Addr().String(),
+		authHeader:   wantAuth,
+	}
+	go fwd.serve()
+	defer fwd.Close()
+
+	cc, err := net.DialTimeout("tcp", fwd.localAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local fwd: %v", err)
+	}
+	defer cc.Close()
+	_, _ = cc.Write([]byte("CONNECT ipinfo.io:443 HTTP/1.1\r\nHost: ipinfo.io:443\r\n\r\n"))
+	br := bufio.NewReader(cc)
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(line, " 200") {
+		t.Fatalf("expected 200 Connection Established, got %q err=%v", line, err)
+	}
+	for {
+		h, _ := br.ReadString('\n')
+		if h == "\r\n" || h == "\n" || h == "" {
+			break
+		}
+	}
+	buf := make([]byte, 7)
+	_, _ = br.Read(buf)
+	if string(buf) != "PING_OK" {
+		t.Fatalf("tunnel payload mismatch: got %q", string(buf))
+	}
+	if gotAuth != wantAuth {
+		t.Fatalf("upstream Proxy-Authorization mismatch: got %q want %q", gotAuth, wantAuth)
+	}
+}
+
+func TestLiveForwarderWebshareUS(t *testing.T) {
+	wsUser := os.Getenv("WS_TEST_USER")
+	wsPass := os.Getenv("WS_TEST_PASS")
+	if wsUser == "" || wsPass == "" {
+		t.Skip("set WS_TEST_USER & WS_TEST_PASS to run live Webshare forwarder E2E test")
+	}
+	spec := &UpstreamProxySpec{
+		Provider: "webshare", Host: "p.webshare.io", Port: 80,
+		Username: wsUser, Password: wsPass, CountryCode: "US", Slot: "US-1",
+	}
+	fwd, err := startSessionProxyForwarder(spec, os.Getenv("WS_TEST_CHAIN"))
+	if err != nil {
+		t.Fatalf("startSessionProxyForwarder: %v", err)
+	}
+	defer fwd.Close()
+	t.Logf("localFwd=%s chain=%s", fwd.LocalProxyURL(), fwd.chainAddr)
+	out, err := exec.Command("curl.exe", "-sS", "--max-time", "15", "-x", fwd.LocalProxyURL(), "https://ipinfo.io/json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("curl via local forwarder failed: %v\n%s", err, string(out))
+	}
+	s := strings.Join(strings.Fields(string(out)), " ")
+	t.Logf("exitGeo=%s", s)
+	if !strings.Contains(s, `"country": "US"`) {
+		t.Fatalf("expected US exit country, got %s", s)
+	}
+}
+
+func TestValidateDesktopUIURLLocalOnly(t *testing.T) {
+	if got := validateDesktopUIURL("", 5399, false); got != "http://127.0.0.1:5399/" {
+		t.Fatalf("default URL = %q, want http://127.0.0.1:5399/", got)
+	}
+	if got := validateDesktopUIURL("https://untrusted.example/", 5399, true); got != "http://127.0.0.1:5399/" {
+		t.Fatalf("external HTTPS URL must be rejected even in dev mode, got %q", got)
+	}
+	if got := validateDesktopUIURL("http://127.0.0.1:3000/", 5399, true); got != "http://127.0.0.1:3000/" {
+		t.Fatalf("dev loopback URL should be allowed, got %q", got)
+	}
+}
+
+func TestLocalVaultDPAPIAndDedup(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "test_vault_v3.dpapi")
+	v, err := openLocalVault(tmpFile)
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+
+	en := true
+	cfgView, err := v.SaveProxyConfig("test-secret-ws-key-998877", &en, "ws_user_demo", "ws_pass_secret_42", "backbone", 19380480)
+	if err != nil {
+		t.Fatalf("SaveProxyConfig: %v", err)
+	}
+	if !cfgView.Configured || !cfgView.Enabled || cfgView.USPoolCount != 19380480 {
+		t.Fatalf("unexpected cfgView: %+v", cfgView)
+	}
+
+	acct, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "LocalTest@gmail.com",
+		RefreshToken: "1//0eSecretLocalRefreshTokenXYZ",
+		Note:         "unit-test",
+		TierTag:      "ultra5x",
+		ProxyIP:      "24.242.42.238",
+		ProxyCountry: "US",
+		ProxyRegion:  "Texas / Dallas",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	if acct.Email != "localtest@gmail.com" || acct.ProxyIP != "24.242.42.238" {
+		t.Fatalf("unexpected account view: %+v", acct)
+	}
+
+	// Verify ZERO plaintext secrets on disk (Windows DPAPI ciphertext only!)
+	diskBytes, err := os.ReadFile(tmpFile)
+	if err != nil {
+		t.Fatalf("ReadFile vault: %v", err)
+	}
+	diskStr := string(diskBytes)
+	for _, secret := range []string{"test-secret-ws-key-998877", "ws_pass_secret_42", "1//0eSecretLocalRefreshTokenXYZ", "localtest@gmail.com"} {
+		if strings.Contains(diskStr, secret) {
+			t.Fatalf("SECURITY FAILURE: plaintext secret %q found in DPAPI vault file!", secret)
+		}
+	}
+
+	// Verify atomic monotonic slot & strict exit-IP deduplication
+	if s1, s2 := v.NextProxySlot(), v.NextProxySlot(); s1 != 1 || s2 != 2 {
+		t.Fatalf("expected slots 1,2 got %d,%d", s1, s2)
+	}
+	ok1, dup1, _ := v.ReserveUniqueExitIP(UsedProxyIPRecord{ExitIP: "24.242.42.238", ProxySlot: "US-1", SessionID: "sess1"})
+	if !ok1 || dup1 {
+		t.Fatalf("first reserve should succeed, got ok=%v dup=%v", ok1, dup1)
+	}
+	ok2, dup2, _ := v.ReserveUniqueExitIP(UsedProxyIPRecord{ExitIP: "24.242.42.238", ProxySlot: "US-2", SessionID: "sess2"})
+	if ok2 || !dup2 {
+		t.Fatalf("duplicate exit IP MUST be rejected, got ok=%v dup=%v", ok2, dup2)
+	}
+	v.BindProxyIPToAccount("24.242.42.238", "sess1", acct.ID, acct.Email)
+
+	// Re-open vault from encrypted disk file & verify full persistence
+	v2, err := openLocalVault(tmpFile)
+	if err != nil {
+		t.Fatalf("reopenLocalVault: %v", err)
+	}
+	sec := v2.GetProxyConfigSecret()
+	if sec.APIKey != "test-secret-ws-key-998877" || sec.ProxyPassword != "ws_pass_secret_42" || sec.NextSlot != 3 {
+		t.Fatalf("reopened proxy secret mismatch: %+v", sec)
+	}
+	used := v2.ListUsedProxyIPs(10)
+	if len(used) != 1 || used[0].Status != "used" || used[0].AccountEmail != "localtest@gmail.com" {
+		t.Fatalf("reopened used IPs mismatch: %+v", used)
+	}
+	fullAcct, ok := v2.GetAccount(acct.ID)
+	if !ok || fullAcct.RefreshToken != "1//0eSecretLocalRefreshTokenXYZ" {
+		t.Fatalf("reopened account RT mismatch")
+	}
+
+	// Soft-delete wipes RT; purge removes record
+	delOK, _, err := v2.SoftDeleteAccount(acct.ID)
+	if err != nil || !delOK {
+		t.Fatalf("SoftDeleteAccount failed: %v", err)
+	}
+	afterDel, _ := v2.GetAccount(acct.ID)
+	if afterDel.RefreshToken != "" || !afterDel.Deleted {
+		t.Fatalf("SoftDeleteAccount must wipe RT and mark deleted")
+	}
+	purged, err := v2.PurgeAccount(acct.ID)
+	if err != nil || !purged || len(v2.ListAccounts(true)) != 0 {
+		t.Fatalf("PurgeAccount failed")
+	}
+}
+
+func TestAllocateUniqueUSProxyLocal(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "alloc_vault_v3.dpapi")
+	v, err := openLocalVault(tmpFile)
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+	en := true
+	_, err = v.SaveProxyConfig("k", &en, "demo_u", "demo_p", "backbone", 1000)
+	if err != nil {
+		t.Fatalf("SaveProxyConfig: %v", err)
+	}
+	// Pre-seed an already-used IP
+	v.ReserveUniqueExitIP(UsedProxyIPRecord{ExitIP: "24.242.42.238", ProxySlot: "US-0", SessionID: "prev"})
+
+	call := 0
+	mockProbe := func(spec *UpstreamProxySpec, _ string) webshareProbeResult {
+		call++
+		switch call {
+		case 1:
+			return webshareProbeResult{OK: false, Error: "上游节点不可用: HTTP/1.1 502 Bad Gateway"}
+		case 2:
+			return webshareProbeResult{OK: true, ExitIP: "185.10.20.30", CountryCode: "DE"}
+		case 3:
+			return webshareProbeResult{OK: true, ExitIP: "24.242.42.238", CountryCode: "US", Region: "Texas"}
+		default:
+			return webshareProbeResult{OK: true, ExitIP: "75.228.175.119", CountryCode: "US", Region: "California / LA", Org: "AT&T", LatencyMs: 420}
+		}
+	}
+
+	res := allocateUniqueUSProxyLocal(v, "sess_new", "u@gmail.com", "", true, mockProbe)
+	if !res.OK || !res.Enabled || res.Proxy == nil {
+		t.Fatalf("expected successful US dedup allocation, got %+v", res)
+	}
+	if res.Attempts != 4 || res.Proxy.ExitIP != "75.228.175.119" || res.Proxy.Slot != "US-4" {
+		t.Fatalf("unexpected allocation result: attempts=%d ip=%s slot=%s", res.Attempts, res.Proxy.ExitIP, res.Proxy.Slot)
+	}
+}
+
+func TestParseDirectProxySpec(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantSch  string
+		wantHost string
+		wantPort int
+		wantUser string
+		wantPass string
+	}{
+		{"198.51.100.10:8080", "http", "198.51.100.10", 8080, "", ""},
+		{"198.51.100.11:8080:myuser:myp:ass", "http", "198.51.100.11", 8080, "myuser", "myp:ass"},
+		{"u1:p1@198.51.100.12:8888", "http", "198.51.100.12", 8888, "u1", "p1"},
+		{"http://u2:p2@proxy.example.com:3128", "http", "proxy.example.com", 3128, "u2", "p2"},
+		{"socks5://suser:spass@203.0.113.5:1080", "socks5", "203.0.113.5", 1080, "suser", "spass"},
+		{"socks5h://127.0.0.1:7890", "socks5", "127.0.0.1", 7890, "", ""},
+	}
+	for _, tc := range cases {
+		spec, err := parseDirectProxySpec(tc.raw)
+		if err != nil {
+			t.Fatalf("parseDirectProxySpec(%q) unexpected err: %v", tc.raw, err)
+		}
+		if spec.Provider != "custom" || spec.Scheme != tc.wantSch || spec.Host != tc.wantHost || spec.Port != tc.wantPort || spec.Username != tc.wantUser || spec.Password != tc.wantPass {
+			t.Fatalf("parseDirectProxySpec(%q) = %+v, want %+v", tc.raw, spec, tc)
+		}
+	}
+
+	bad := []string{
+		"",
+		"not-a-proxy",
+		"169.254.169.254:80",
+		"0.0.0.0:8080",
+		"ftp://198.51.100.1:21",
+		"http://198.51.100.1:99999",
+		"http://u\r\nx:p@198.51.100.1:8080",
+	}
+	for _, b := range bad {
+		if _, err := parseDirectProxySpec(b); err == nil {
+			t.Errorf("expected rejection for bad direct proxy %q, got nil", b)
+		}
+	}
+}
+
+func TestSOCKS5AuthForwarder(t *testing.T) {
+	// Mock local RFC 1928 + RFC 1929 SOCKS5 server verifying user/pass auth & DOMAINNAME CONNECT
+	var gotUser, gotPass, gotDomain string
+	var gotPort int
+	s5Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer s5Ln.Close()
+	go func() {
+		c, err := s5Ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var hdr [2]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[0] != 0x05 {
+			return
+		}
+		methods := make([]byte, hdr[1])
+		if _, err := io.ReadFull(c, methods); err != nil {
+			return
+		}
+		// Select username/password auth (0x02)
+		_, _ = c.Write([]byte{0x05, 0x02})
+		var ah [2]byte
+		if _, err := io.ReadFull(c, ah[:]); err != nil {
+			return
+		}
+		ub := make([]byte, ah[1])
+		_, _ = io.ReadFull(c, ub)
+		gotUser = string(ub)
+		var pl [1]byte
+		_, _ = io.ReadFull(c, pl[:])
+		pb := make([]byte, pl[0])
+		_, _ = io.ReadFull(c, pb)
+		gotPass = string(pb)
+		_, _ = c.Write([]byte{0x01, 0x00}) // Auth OK
+
+		var reqHdr [4]byte
+		if _, err := io.ReadFull(c, reqHdr[:]); err != nil || reqHdr[1] != 0x01 || reqHdr[3] != 0x03 {
+			return
+		}
+		var dl [1]byte
+		_, _ = io.ReadFull(c, dl[:])
+		db := make([]byte, dl[0])
+		_, _ = io.ReadFull(c, db)
+		gotDomain = string(db)
+		var pb2 [2]byte
+		_, _ = io.ReadFull(c, pb2[:])
+		gotPort = int(pb2[0])<<8 | int(pb2[1])
+		// Reply succeeded (BND 127.0.0.1:0)
+		_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+		_, _ = c.Write([]byte("SOCKS5_TUNNEL_OK"))
+	}()
+
+	host, pStr, _ := net.SplitHostPort(s5Ln.Addr().String())
+	spec, err := parseDirectProxySpec("socks5://s5user:s5pass@" + host + ":" + pStr)
+	if err != nil {
+		t.Fatalf("parseDirectProxySpec loopback socks5: %v", err)
+	}
+	fwd, err := startSessionProxyForwarder(spec, "")
+	if err != nil {
+		t.Fatalf("startSessionProxyForwarder socks5: %v", err)
+	}
+	defer fwd.Close()
+
+	cc, err := net.DialTimeout("tcp", fwd.localAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local fwd: %v", err)
+	}
+	defer cc.Close()
+	_, _ = cc.Write([]byte("CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n"))
+	br := bufio.NewReader(cc)
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(line, " 200") {
+		t.Fatalf("expected 200 Connection Established, got %q err=%v", line, err)
+	}
+	for {
+		h, _ := br.ReadString('\n')
+		if h == "\r\n" || h == "\n" || h == "" {
+			break
+		}
+	}
+	buf := make([]byte, 16)
+	_, _ = io.ReadFull(br, buf)
+	if string(buf) != "SOCKS5_TUNNEL_OK" {
+		t.Fatalf("SOCKS5 tunnel payload mismatch: got %q", string(buf))
+	}
+	if gotUser != "s5user" || gotPass != "s5pass" || gotDomain != "accounts.google.com" || gotPort != 443 {
+		t.Fatalf("SOCKS5 handshake mismatch: user=%q pass=%q domain=%q port=%d", gotUser, gotPass, gotDomain, gotPort)
+	}
+}
+
+func TestUnlimitedConcurrencyAndCustomPool(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "unlimited_vault.dpapi")
+	v, err := openLocalVault(tmpFile)
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+
+	// Default maxConcurrent = 0 (unlimited): prepare 8 simultaneous sessions cleanly with zero 429!
+	mgr := newSessionManager(30*time.Second, "", true, v, DefaultMaxConcurrentSessions)
+	defer mgr.ShutdownAll()
+	if mgr.MaxConcurrent() != 0 {
+		t.Fatalf("expected default unlimited concurrency 0, got %d", mgr.MaxConcurrent())
+	}
+	seenPorts := map[int]bool{}
+	for i := 0; i < 8; i++ {
+		sv, active, err := mgr.Prepare(false, "batch", "ultra5x", nil)
+		if err != nil {
+			t.Fatalf("unlimited Prepare #%d failed: %v", i+1, err)
+		}
+		if active != i+1 {
+			t.Fatalf("expected active=%d, got %d", i+1, active)
+		}
+		if seenPorts[sv.Port] {
+			t.Fatalf("duplicate port allocated: %d", sv.Port)
+		}
+		seenPorts[sv.Port] = true
+	}
+
+	// Verify DPAPI-encrypted custom proxy pool persistence & masked view (no password exposure)
+	en := true
+	view, saved, bad, err := v.SaveCustomProxyPool([]string{
+		"198.51.100.10:8080",
+		"socks5://secretUser:secretPass99@203.0.113.9:1080",
+		"invalid-line-here",
+	}, "custom", &en)
+	if err != nil || saved != 2 || len(bad) != 1 || view.CustomProxyCount != 2 || view.ProxySource != "custom" {
+		t.Fatalf("SaveCustomProxyPool mismatch: saved=%d bad=%v view=%+v err=%v", saved, bad, view, err)
+	}
+	for _, pv := range view.CustomProxyPreview {
+		if strings.Contains(pv, "secretPass99") {
+			t.Fatalf("SECURITY FAILURE: custom proxy password leaked into preview: %q", pv)
+		}
+	}
+	diskBytes, _ := os.ReadFile(tmpFile)
+	if strings.Contains(string(diskBytes), "secretPass99") {
+		t.Fatalf("SECURITY FAILURE: custom proxy password found in plaintext on disk!")
+	}
+}

@@ -1,0 +1,9 @@
+# Local runtime & private user data (never commit)
+*.dpapi
+*.key
+.env
+.env.*
+*.log
+*.tmp
+.kp-ag-browser/
+auth-dir/

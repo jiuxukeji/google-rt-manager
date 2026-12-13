@@ -1,0 +1,730 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>google转发管理 · 开源免费无限版</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230ea5e9'/%3E%3Cstop offset='1' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M32 13L13 22.5L32 32L51 22.5L32 13Z' fill='none' stroke='%23ffffff' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M13 41.5L32 51L51 41.5M13 32L32 41.5L51 32' fill='none' stroke='%23e0f2fe' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<div id="appShell" class="ready" style="display:flex">
+  <div class="desk-body">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sb-top">
+        <div class="brand">
+          <div class="brand-ico" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+            </svg>
+          </div>
+          <div class="brand-meta">
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.0.1 开源</span></h1>
+            <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sb-nav">
+        <div class="nav-grp">本地工作区</div>
+        <nav class="nav" aria-label="主导航">
+          <button class="active" data-tab="authlab" onclick="switchTab('authlab')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+              多线程授权台
+            </span>
+            <span class="cnt" id="cntAuthSlots">0/∞</span>
+          </button>
+          <button data-tab="platform" onclick="switchTab('platform')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 12h16M14 6l6 6-6 6M10 18l-6-6 6-6"/></svg>
+              台子号池补号
+            </span>
+            <span class="cnt" id="cntPlatformActive">0/3</span>
+          </button>
+          <button data-tab="family" onclick="switchTab('family')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="9" cy="7" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M3 20a6 6 0 0 1 12 0M15 20a4.5 4.5 0 0 1 6-4.2"/></svg>
+              母子家庭组额度
+            </span>
+            <span class="cnt" id="cntFamilyBadge">0</span>
+          </button>
+          <button data-tab="oauth" onclick="switchTab('oauth')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+              本地账号库
+            </span>
+            <span class="cnt" id="cntOAuth">0</span>
+          </button>
+          <button data-tab="proxy" onclick="switchTab('proxy')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+              代理 IP 池（直连/住宅）
+            </span>
+            <span class="cnt" id="cntProxyIPs">0</span>
+          </button>
+          <button data-tab="verify" onclick="switchTab('verify')">
+            <span class="nav-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
+              RT 验活与导入
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sb-foot">
+        <div class="user-card">
+          <div class="user-av">本</div>
+          <div class="user-info">
+            <div class="user-em" id="localHostName">本机工作站</div>
+            <div class="user-tier" id="localVaultBadge">DPAPI 本地加密库</div>
+          </div>
+        </div>
+        <div class="sb-foot-acts">
+          <button class="sm" id="bRefresh" onclick="refreshAll()" style="flex:1">刷新状态</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Right Column -->
+    <div class="desk-main">
+      <header class="cmd-bar">
+        <div class="cmd-title-wrap">
+          <h2 class="cmd-title" id="pageTitle">多线程授权台</h2>
+          <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 智能托管直开 Cloud Shell</span>
+        </div>
+        <div class="actions">
+          <span class="b valid" id="engineBadge">开源免费版 v1.0.1 · ∞ 无限制</span>
+          <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- VIEW 1: Multi-Threaded OAuth Workstation (Default Active) -->
+        <section class="view active" id="tab-authlab">
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>⚡ Antigravity 免费无限多线程授权台
+                <span class="subtag">∞ 无限制自动并发 · 直连自定义 IP 登录 · 零卡密零设备限制</span>
+              </h2>
+              <div class="actions">
+                <select id="agMaxConc" onchange="changeMaxConcurrency()" title="默认 ∞ 无限制自动并发，也可按需设置限流上限" style="width:auto;padding:5px 8px;font-size:12px">
+                  <option value="0" selected>并发模式: ∞ 无限制自动并发</option>
+                  <option value="5">可选限流: 5 窗口</option>
+                  <option value="10">可选限流: 10 窗口</option>
+                  <option value="20">可选限流: 20 窗口</option>
+                  <option value="50">可选限流: 50 窗口</option>
+                </select>
+                <button class="gold" id="btnAgLogin" onclick="startAgRealLogin()">+ 开启授权窗口 (0/∞)</button>
+              </div>
+            </div>
+
+            <div class="fgrid3" style="align-items:end">
+              <div class="field" style="margin-bottom:0">
+                <label for="agNote">账号备注（可选）</label>
+                <input id="agNote" autocomplete="off" placeholder="例如：美区住宅号 / 批次01">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="agTier">会员标签（自填）</label>
+                <input id="agTier" autocomplete="off" placeholder="pro / ultra5x / ultra20x" list="tierPresets">
+                <datalist id="tierPresets">
+                  <option value="pro"><option value="ultra5x"><option value="ultra20x">
+                </datalist>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="agVerifyMode">提取后模型验证策略</label>
+                <select id="agVerifyMode" onchange="saveAgVerifyMode()">
+                  <option value="fast">⚡ 极速探活（1~2 核心模型 · 约 3 秒 · 推荐）</option>
+                  <option value="skip">🚀 跳过验模型（提取 RT/AT 秒入库 · 约 1 秒）</option>
+                  <option value="full">🔍 全量验活（全部 29 模型 · 约 35 秒）</option>
+                </select>
+              </div>
+            </div>
+
+            <details id="oauthClientDetails" style="margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,.55)">
+              <summary style="cursor:pointer;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <span>⚙ Google OAuth 客户端配置（纯开源无内置密钥 · 本机 DPAPI 加密保存，也可通过环境变量传入）</span>
+                <span class="b" id="oauthClientBadge">未配置</span>
+              </summary>
+              <div class="fgrid" style="align-items:end;margin-top:8px">
+                <div class="field" style="margin-bottom:0">
+                  <label for="agOAuthCid">OAuth Client ID（*.apps.googleusercontent.com）</label>
+                  <input id="agOAuthCid" class="mono" autocomplete="off" spellcheck="false" placeholder="xxx.apps.googleusercontent.com">
+                </div>
+                <div class="field" style="margin-bottom:0">
+                  <label for="agOAuthSec">OAuth Client Secret（保存后本机 DPAPI 加密）</label>
+                  <div class="actions">
+                    <input id="agOAuthSec" type="password" class="mono" autocomplete="new-password" placeholder="粘贴 Client Secret（已保存时留空仅改 ID）" style="flex:1">
+                    <button class="primary sm" id="btnSaveOAuthClient" onclick="saveOAuthClientConfig()">保存配置</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <div class="fgrid" style="align-items:end;margin-top:10px">
+              <div class="field" style="margin-bottom:0">
+                <label for="agDirectProxy">🌐 直接接入代理 IP 登录（可选 · 支持 HTTP / SOCKS5 / 账密 · 零浏览器密码弹窗）</label>
+                <div class="actions">
+                  <input id="agDirectProxy" class="mono" autocomplete="off" spellcheck="false" placeholder="留空走代理池/直连；或填 ip:port / ip:port:user:pass / http://... / socks5://user:pass@ip:port" style="flex:1">
+                  <button class="soft sm" id="btnTestDirectProxy" onclick="testDirectProxyNow()">测试连通</button>
+                  <button class="sm" onclick="$('#agDirectProxy').value='';$('#agDirectProxyHint').textContent=''">清空</button>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label>当前直连 IP 探测 / 代理池状态</label>
+                <div style="display:flex;align-items:center;gap:8px;min-height:34px;flex-wrap:wrap">
+                  <span class="proxy-pill" id="agProxyStatusPill" onclick="switchTab('proxy')" title="点击配置自定义代理 IP 池或 Webshare">检测代理池…</span>
+                  <span class="hint mono" id="agDirectProxyHint"></span>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:16px;margin-top:10px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#34d399;font-weight:600">
+                <input type="checkbox" id="agAutoPilot" checked style="width:auto;margin:0"> 🤖 全程智能托管（直开 Cloud Shell → 自动输账号/密码/2FA → 跳验证码暂停等你处理 → 不跳自动下一步直到提取 RT）
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#e0f2fe;font-weight:500">
+                <input type="checkbox" id="agGuidedFlow" checked style="width:auto;margin:0"> 直开 Cloud Shell 验证流程
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--soft)">
+                <input type="checkbox" id="agAutoOpen" checked style="width:auto;margin:0"> 自动弹出独立隔离浏览器
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#93c5fd;font-weight:500">
+                <input type="checkbox" id="agUseProxy" checked style="width:auto;margin:0"> 🌐 启用代理池自动分配与出口 IP 去重
+              </label>
+            </div>
+
+            <div class="batch-box">
+              <div class="batch-hd">
+                <div class="batch-title">
+                  <span>⚡ 批量账号自动填充队列（支持单行附带专属代理 IP）</span>
+                  <span class="privacy-pill">🔒 纯本机内存运行 · 零云端上传</span>
+                  <span class="subtag" id="agQueueSummary">待分配 0 条</span>
+                </div>
+                <div class="actions">
+                  <button class="primary sm" id="btnBatchFill" onclick="launchBatchFillSlots()">🚀 一键全部自动并发开窗</button>
+                  <button class="sm" onclick="clearCredQueue()">清空队列</button>
+                </div>
+              </div>
+              <textarea id="agCredBatch" class="cred-textarea mono" rows="3" spellcheck="false" autocomplete="off" placeholder="每行一条，支持 ---- / | / Tab / 空格分隔，支持可选 2FA 及最后一列专属直连代理 IP：&#10;alice@gmail.com----MyPass123----JBSWY3DPEHPK3PXP&#10;bob@gmail.com----Pass456----MZXW6YTBOI======----socks5://user:pass@1.2.3.4:1080&#10;charlie@gmail.com----Pass789----1.2.3.4:8080:proxyuser:proxypass" oninput="syncCredQueueFromInput()"></textarea>
+              <div class="batch-hint">
+                默认开启 ∞ 无限制自动并发：一键即可按队列全部拉起独立隔离 Chrome 窗口；每窗口优先使用该行专属代理 IP → 上方直连代理 IP → 代理池自动分配去重 IP，全程本地透明认证转发（HTTP/SOCKS5 均无密码弹窗）。
+              </div>
+            </div>
+
+            <div id="agSessionsWrap" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+              <div class="card-hd" style="margin-bottom:4px">
+                <h2 style="font-size:12.5px">并发窗口工位 <span class="subtag" id="agSlotSummary">运行中 0 · ∞ 无限制自动并发</span></h2>
+                <button class="sm" onclick="pollSessions()">刷新队列</button>
+              </div>
+              <div class="sess-grid" id="agSessionsGrid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 1.5: Platform Pool & Automatic Failover / Replenishment (v3.1) -->
+        <section class="view" id="tab-platform">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-lbl">在役槽位（实时在线）</div>
+              <div class="kpi-val" id="kPlActive" style="color:#34d399">0 / 3</div>
+              <div class="kpi-sub" id="kPlActiveSub">固定维持 N 个在役号 · 挂 1 补 1</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">热备库存 RT</div>
+              <div class="kpi-val" id="kPlStandby" style="color:#38bdf8">0</div>
+              <div class="kpi-sub" id="kPlStandbySub">随时秒级顶上空缺槽位</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">5h 冷却中（到期回池）</div>
+              <div class="kpi-val" id="kPlCooldown" style="color:#fbbf24">0</div>
+              <div class="kpi-sub">5h 额度归零暂歇 · 重置后自动回热备</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">已淘汰（跑完 / 禁用 / 封号）</div>
+              <div class="kpi-val" id="kPlDead" style="color:#f87171">0</div>
+              <div class="kpi-sub" id="kPlReqs">累计转发 0 次 · 0 tokens</div>
+            </div>
+          </div>
+
+          <!-- Direct RT Onboarding Box -->
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>⚡ 直接给 RT 就能上号（批量入池 + 自动补满在役槽位）
+                <span class="subtag">支持纯 1//...、邮箱----1//...、CLIProxyAPI JSON · 5 线程并发验活查额度</span>
+              </h2>
+              <div class="actions">
+                <button class="soft sm" id="btnPlSyncLocal" onclick="syncLocalToPlatform()">📥 从本地账号库一键同步</button>
+                <button class="primary sm" id="btnPlPatrol" onclick="patrolPlatformNow()">🔄 立即巡检切号</button>
+                <button class="gold sm" id="btnPlTestChat" onclick="testPlatformChat()">🧪 测试转发与自动切号</button>
+              </div>
+            </div>
+            <textarea id="plRtBatch" class="cred-textarea mono" rows="3" spellcheck="false" autocomplete="off" placeholder="直接粘贴 RT 即可上号（每行一条，支持以下任意格式）：&#10;1//0eXXXXXXXX...&#10;alice@gmail.com----1//0eYYYYYYYY...&#10;或直接粘贴 CLIProxyAPI JSON 数组 / 对象"></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;flex-wrap:wrap">
+              <div class="actions">
+                <input id="plImportNote" autocomplete="off" placeholder="批次备注（可选，例如：ultra5x-美区）" style="width:240px">
+                <button class="gold sm" id="btnPlImport" onclick="importPlatformRTs()">🚀 验活并一键入池上号</button>
+                <button class="sm" onclick="$('#plRtBatch').value=''">清空</button>
+              </div>
+              <span class="hint" id="plImportResult"></span>
+            </div>
+          </div>
+
+          <!-- 3-in-1 Platform Integration Config -->
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>🔌 台子三合一全能对接配置
+                <span class="subtag">OpenAI 转发网关 + CLIProxyAPI 目录热替换 + 供号 API / Webhook 推送</span>
+              </h2>
+              <div class="actions">
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#34d399;font-weight:600;cursor:pointer">
+                  <input type="checkbox" id="plEnabled" checked style="width:auto;margin:0"> 开启自动巡检补号
+                </label>
+                <button class="primary sm" id="btnSavePlCfg" onclick="savePlatformConfig()">保存配置并生效</button>
+              </div>
+            </div>
+
+            <div class="fgrid3" style="margin-bottom:10px">
+              <div class="field" style="margin-bottom:0">
+                <label for="plSlots">在役槽位数（同时在线号数 1~50）</label>
+                <input id="plSlots" type="number" min="1" max="50" value="3">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="plMinQuota">剩余额度切号阈值（%，默认 1%）</label>
+                <input id="plMinQuota" type="number" min="0" max="50" step="0.5" value="1">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="plPatrolSec">自动巡检间隔（秒，15~3600）</label>
+                <input id="plPatrolSec" type="number" min="15" max="3600" value="60">
+              </div>
+            </div>
+
+            <div class="fgrid" style="margin-bottom:10px">
+              <div class="field" style="margin-bottom:0">
+                <label>① OpenAI 兼容转发网关 & 供号 API 鉴权密钥（固定给台子用）</label>
+                <div class="actions">
+                  <input id="plBaseUrl" class="mono" readonly value="http://127.0.0.1:5399/v1" style="flex:1">
+                  <button class="sm" onclick="copyText($('#plBaseUrl').value,'网关地址已复制')">复制地址</button>
+                </div>
+                <div class="actions" style="margin-top:6px">
+                  <input id="plApiKey" class="mono" readonly value="" style="flex:1">
+                  <button class="sm soft" onclick="copyText($('#plApiKey').value,'网关 API Key 已复制')">复制 Key</button>
+                  <button class="sm danger" onclick="rotatePlatformKey()">重置 Key</button>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="plAuthDir">② CLIProxyAPI / 目录热替换（精准维持 N 个 kp_slot_*.json）</label>
+                <div class="actions">
+                  <input id="plAuthDir" class="mono" autocomplete="off" placeholder="例如：C:\cliproxy\auths（跑完/封号自动删旧写新）" style="flex:1">
+                  <button class="sm soft" id="btnSyncDir" onclick="syncAuthDirNow()">立即同步</button>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;gap:8px;flex-wrap:wrap">
+                  <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#e0f2fe;cursor:pointer">
+                    <input type="checkbox" id="plAuthDirEn" style="width:auto;margin:0"> 启用目录热替换（仅管理 kp_slot_*.json）
+                  </label>
+                  <span class="hint mono" id="plAuthDirStatus">未启用</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="fgrid" style="margin-bottom:8px">
+              <div class="field" style="margin-bottom:0">
+                <label for="plWebhookUrl">③ 换号 / 低库存 Webhook 回调 URL（可选）</label>
+                <input id="plWebhookUrl" class="mono" autocomplete="off" placeholder="https://your-panel.example/api/keypulse-hook">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="plWebhookSecret">Webhook 签名密钥（可选，X-KeyPulse-Signature）</label>
+                <input id="plWebhookSecret" type="password" class="mono" autocomplete="new-password" placeholder="留空不签名">
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:6px">
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#fcd34d;cursor:pointer">
+                <input type="checkbox" id="plAutoRecover" checked style="width:auto;margin:0"> 5h 额度跑完自动冷却，重置时间一到自动回热备池复用
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#93c5fd;cursor:pointer">
+                <input type="checkbox" id="plWebhookRT" style="width:auto;margin:0"> Webhook 推送附带新号 RT 明文
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--soft)">
+                热备低库存告警线 ≤ <input id="plLowStock" type="number" min="0" max="100" value="2" style="width:58px;padding:2px 6px">
+              </label>
+            </div>
+
+            <details style="margin-top:10px">
+              <summary class="hint" style="cursor:pointer;color:#7dd3fc">📖 查看台子接口对接示例（OpenAI 网关 / 拉取活跃 RT / 上报封号秒换新号）</summary>
+              <div class="code-box" id="plApiDocs" style="margin-top:8px"></div>
+            </details>
+          </div>
+
+          <!-- Pool Account Table -->
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>📋 号池实时状态 <span class="subtag" id="plPoolCount">共 0 个账号</span></h2>
+              <div class="actions">
+                <div class="chips" id="plFilterChips">
+                  <span class="chip active" data-v="ALL" onclick="setPlatformFilter('ALL')">全部</span>
+                  <span class="chip" data-v="active" onclick="setPlatformFilter('active')">在役</span>
+                  <span class="chip" data-v="standby" onclick="setPlatformFilter('standby')">热备</span>
+                  <span class="chip" data-v="cooldown" onclick="setPlatformFilter('cooldown')">5h冷却</span>
+                  <span class="chip" data-v="dead" onclick="setPlatformFilter('dead')">已淘汰</span>
+                </div>
+                <button class="danger sm" onclick="purgeDeadPlatform()">清理已淘汰</button>
+                <button class="sm" onclick="loadPlatformState()">刷新</button>
+              </div>
+            </div>
+            <div id="plTableWrap"></div>
+          </div>
+
+          <!-- Swap Audit Events -->
+          <div class="card">
+            <div class="card-hd">
+              <h2>🕒 自动切号与补号审计日志 <span class="subtag" id="plEvCount">最近 0 条</span></h2>
+            </div>
+            <div class="ev-list" id="plEventsList"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 1.8: Family Group Parent + 5 Disposable Children Quota & Reset Gate (v3.2) -->
+        <section class="view" id="tab-family">
+          <!-- Unread Actionable Alerts Banner -->
+          <div id="famAlertsWrap" style="display:none;margin-bottom:12px">
+            <div class="card-hd" style="margin-bottom:6px">
+              <h2 style="font-size:13px">🔔 实时跑付提醒（余量加号 / 重置验全 29 模型）<span class="subtag" id="famAlertCnt">0 条未读</span></h2>
+              <button class="sm" onclick="ackFamilyAlert('ALL')">全部标为已读</button>
+            </div>
+            <div class="fam-alert-bar" id="famAlertBar"></div>
+          </div>
+
+          <!-- KPI Overview -->
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-lbl">家庭组母账号数</div>
+              <div class="kpi-val" id="kFamParents">0</div>
+              <div class="kpi-sub" id="kFamSlotsSub">0 / 0 个一次性子号在役</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">总计还可跑额度</div>
+              <div class="kpi-val" id="kFamRunnable" style="color:#34d399">0%</div>
+              <div class="kpi-sub" id="kFamEquiv">约等效 0.00 个满额子号</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">当前可新增子号空位</div>
+              <div class="kpi-val" id="kFamFreeSlots" style="color:#38bdf8">0</div>
+              <div class="kpi-sub" id="kFamReadySub">0 个母账号可直接加号跑付</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">待重置验证（全 29 模型）</div>
+              <div class="kpi-val" id="kFamPendingVerify" style="color:#fbbf24">0</div>
+              <div class="kpi-sub">5h/周额度重置自动提醒验全模型</div>
+            </div>
+          </div>
+
+          <!-- Add / Manage Parent Account Card -->
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>👨‍👩‍👧‍👦 添加家庭组母账号（每母号默认 5 个一次性子账号）
+                <span class="subtag">绑定母号 RT 可自动监测 5h/周额度重置时间并一键验证全部 29 模型</span>
+              </h2>
+              <div class="actions">
+                <button class="primary sm" id="btnFamCheckResets" onclick="checkFamilyResets()">🔄 检测全部母号重置/周刷新</button>
+                <button class="sm" onclick="loadFamilyOverview()">刷新</button>
+              </div>
+            </div>
+            <div class="fgrid3" style="margin-bottom:8px">
+              <div class="field" style="margin-bottom:0">
+                <label for="famEmail">母账号邮箱（必填）</label>
+                <input id="famEmail" autocomplete="off" placeholder="parent01@gmail.com">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="famTier">会员档位</label>
+                <input id="famTier" autocomplete="off" placeholder="ultra20x / ultra5x / pro" value="ultra5x" list="tierPresets">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="famMaxChildren">子账号名额上限（默认 5）</label>
+                <input id="famMaxChildren" type="number" min="1" max="10" value="5">
+              </div>
+            </div>
+            <div class="fgrid" style="margin-bottom:8px">
+              <div class="field" style="margin-bottom:0">
+                <label for="famParentRT">母账号自身 RT（可选，用于追踪母号 5h/周重置与全量 29 模型验证）</label>
+                <input id="famParentRT" class="mono" autocomplete="off" spellcheck="false" placeholder="1//0e...（留空也可建档，验证时可用任意家庭组 RT）">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="famNote">备注（可选）</label>
+                <input id="famNote" autocomplete="off" placeholder="例如：美区 Ultra 母号 A 组">
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#fcd34d;cursor:pointer">
+                <input type="checkbox" id="famAutoVerify" checked style="width:auto;margin:0"> 检测到 5h 重置 / 周额度刷新后，自动触发全部 29 模型验证（全通过立刻提示加子号跑付）
+              </label>
+              <button class="gold sm" id="btnFamAddParent" onclick="saveFamilyParent()">+ 添加 / 更新母账号</button>
+            </div>
+          </div>
+
+          <!-- Parent Account Cards Grid -->
+          <div id="famGridWrap"></div>
+        </section>
+
+        <!-- VIEW 2: Local Account Asset Pool -->
+        <section class="view" id="tab-oauth">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-lbl">本地已存 RT 账号</div>
+              <div class="kpi-val" id="kOAuth">0</div>
+              <div class="kpi-sub" id="kOAuthSub">0 有效 · 0 异常</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">已去重美国 IP 数</div>
+              <div class="kpi-val" id="kDedupIPs" style="color:#38bdf8">0</div>
+              <div class="kpi-sub">本机永久去重台账 · 绝不重复</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">可用模型检测统计</div>
+              <div class="kpi-val" id="kVerify" style="color:#34d399">未验证</div>
+              <div class="kpi-sub">随时点击「验模型」测 29 模型</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">提取额度与存储</div>
+              <div class="kpi-val" style="font-size:16px;color:#e0f2fe">∞ 无限免费 · DPAPI</div>
+              <div class="kpi-sub">零登录零限制 · 本地加密离线导出</div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="actions" style="flex:1;min-width:260px">
+              <div class="search-wrap">
+                <input id="qOAuth" autocomplete="off" placeholder="搜索邮箱 / 出口 IP / 备注…" oninput="renderAccounts()">
+                <span class="kbd">Ctrl K</span>
+              </div>
+              <div class="chips" id="oauthChips">
+                <span class="chip active" data-v="ALL" onclick="setOAuthFilter('ALL')">全部</span>
+                <span class="chip" data-v="valid" onclick="setOAuthFilter('valid')">有效</span>
+                <span class="chip" data-v="bad" onclick="setOAuthFilter('bad')">异常</span>
+              </div>
+              <select id="fTier" onchange="renderAccounts()"><option value="">会员全部</option></select>
+              <select id="fDate" onchange="renderAccounts()"><option value="">日期全部</option></select>
+            </div>
+            <div class="actions">
+              <button class="soft sm" id="bRefAll" onclick="refreshAllAccounts()">并发批量验活</button>
+              <button class="danger sm" onclick="cleanupRevoked()">清理失效</button>
+              <button class="sm" onclick="exportCsv()">导出 CSV</button>
+            </div>
+          </div>
+
+          <div id="oauthContainer"></div>
+        </section>
+
+        <!-- VIEW 3: Direct Custom IP Pool & Webshare US Residential Proxy Pool -->
+        <section class="view" id="tab-proxy">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-lbl">代理池运行状态</div>
+              <div class="kpi-val" id="kProxyState" style="color:#94a3b8">未配置</div>
+              <div class="kpi-sub" id="kProxyUser">支持直连自定义 IP 池或 Webshare</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">自定义直连 IP / US 住宅池</div>
+              <div class="kpi-val" id="kProxyPool" style="color:#38bdf8">-</div>
+              <div class="kpi-sub">支持 HTTP / SOCKS5 / 账密自动去重</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">已去重锁定 IP 数</div>
+              <div class="kpi-val" id="kProxyUsed" style="color:#34d399">0</div>
+              <div class="kpi-sub">本机永久去重 · 后续账号绝不重复</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-lbl">本机透明认证转发</div>
+              <div class="kpi-val" id="kProxyMode" style="font-size:15px">HTTP + SOCKS5</div>
+              <div class="kpi-sub" id="kProxyChain">自动适配国内代理链 / 海外直连</div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>🌐 直接接入自定义代理 IP 池（HTTP / HTTPS / SOCKS5 · 自动一窗一 IP 去重）
+                <span class="subtag">本机 DPAPI 加密存储 · 透明认证转发零弹窗 · 支持任意国家/独享/住宅/机场端口</span>
+              </h2>
+              <div class="actions">
+                <select id="customProxySource" style="width:auto;padding:5px 8px;font-size:12px">
+                  <option value="auto">分配策略: 优先自定义池 (auto)</option>
+                  <option value="custom">分配策略: 仅用自定义池</option>
+                  <option value="webshare">分配策略: 仅用 Webshare 池</option>
+                </select>
+                <span class="subtag mono" id="customPoolCountBadge">已存 0 条</span>
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label for="customProxyBatch">粘贴自定义代理 IP 列表（每行一条，支持以下全部格式，保存后按窗口自动轮询并验证出口 IP 去重）</label>
+              <textarea id="customProxyBatch" class="cred-textarea mono" rows="4" spellcheck="false" autocomplete="off" placeholder="198.51.100.10:8080&#10;198.51.100.11:8080:proxyuser:proxypass&#10;user:pass@198.51.100.12:8888&#10;http://user:pass@us-node.example.com:8000&#10;socks5://user:pass@198.51.100.13:1080"></textarea>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div class="actions">
+                <button class="gold sm" id="btnSaveCustomPool" onclick="saveCustomProxyPool()">💾 保存自定义 IP 池（DPAPI 加密）</button>
+                <button class="soft sm" id="btnTestProxyTop" onclick="testProxyIP()">🧪 测试抽取 1 个可用去重 IP</button>
+                <button class="danger sm" onclick="clearCustomProxyPool()">清空自定义池</button>
+              </div>
+              <span class="hint" id="customProxyPreviewHint"></span>
+            </div>
+            <div id="customProxyPreviewList" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
+          </div>
+
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>🇺🇸 Webshare 美国住宅流量 IP 池（可选）
+                <span class="subtag">本机 DPAPI 加密保存 · 实时探活真实美国出口 IPv4 并全局去重</span>
+              </h2>
+              <span class="subtag mono" id="wsKeyPreview">未配置密钥</span>
+            </div>
+            <div class="fgrid" style="align-items:end">
+              <div class="field" style="margin-bottom:0">
+                <label for="wsApiKey">Webshare API 密钥（dashboard.webshare.io/userapi/keys）</label>
+                <input id="wsApiKey" type="password" class="mono" autocomplete="new-password" placeholder="粘贴 API 密钥（已保存时留空可仅修改开关）">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label>国家与去重策略</label>
+                <input value="仅美国 (US) · 真实出口 IPv4 永久去重 + 自动跳过 502 离线节点" disabled>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#e0f2fe;font-weight:500">
+                <input type="checkbox" id="wsEnabled" checked style="width:auto;margin:0"> 开启授权窗口时自动分配唯一美国住宅 IP 并永久去重
+              </label>
+              <div class="actions">
+                <button class="primary sm" id="btnSaveProxy" onclick="saveProxyConfig()">保存并同步 Webshare 池</button>
+                <button class="soft sm" id="btnTestProxy" onclick="testProxyIP()">测试提取 1 个美国 IP</button>
+                <button class="danger sm" onclick="resetProxyIPs()">清空去重历史</button>
+              </div>
+            </div>
+            <div id="wsTestResult" style="margin-top:10px"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <h2>📋 已分配美国 IP 去重台账 <span class="subtag" id="wsLedgerCnt">0 条记录</span></h2>
+              <button class="sm" onclick="loadProxyConfig()">刷新台账</button>
+            </div>
+            <div class="tbl-wrap">
+              <table>
+                <thead><tr><th>美国出口 IP</th><th>地区 / ISP</th><th>Webshare 槽位</th><th>绑定 Google 账号</th><th>状态</th><th>分配时间</th></tr></thead>
+                <tbody id="proxyIpTb"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: RT Diagnostic & Manual Import -->
+        <section class="view" id="tab-verify">
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>🔍 RT 有效性诊断与手动入库 <span class="subtag">本机直连验证 refresh_token 是否有效并可导入本地加密库</span></h2>
+            </div>
+            <div class="field">
+              <label for="agVerifyRt">refresh_token（以 1// 开头）</label>
+              <input id="agVerifyRt" class="mono" autocomplete="off" spellcheck="false" placeholder="1//0eM6jCRhDcmfOCgYI..." onkeydown="if(event.key==='Enter')verifyAgRt()">
+            </div>
+            <div class="fgrid" style="margin-bottom:10px">
+              <div class="field" style="margin-bottom:0">
+                <label for="impEmail">导入邮箱（仅手动导入时填写）</label>
+                <input id="impEmail" autocomplete="off" placeholder="user@gmail.com">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="impNote">备注（可选）</label>
+                <input id="impNote" autocomplete="off" placeholder="手动导入">
+              </div>
+            </div>
+            <div class="actions">
+              <button class="primary sm" id="btnAgVerify" onclick="verifyAgRt()">检测 RT 有效性</button>
+              <button class="soft sm" id="btnAgImport" onclick="importManualRt()">导入本地账号库</button>
+              <button class="sm" onclick="$('#agVerifyRt').value='';$('#agVerifyResult').innerHTML=''">清空</button>
+            </div>
+            <div id="agVerifyResult" style="margin-top:12px"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Bottom Status Bar -->
+  <footer class="statusbar">
+    <div class="sb-grp">
+      <span class="sb-item"><span class="led on" id="sbLed"></span><span id="sbEngine">开源免费引擎 · 无限提取 RT</span></span>
+      <span class="sb-sep"></span>
+      <span class="sb-item mono" id="sbSlots">并发工位: 0 / ∞ 无限制</span>
+      <span class="sb-sep"></span>
+      <span class="sb-item mono" id="sbChain">本地代理链: 检测中…</span>
+    </div>
+    <div class="sb-grp">
+      <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
+      <span class="sb-sep"></span>
+      <span class="sb-item mono">v1.0.1 MIT Open Source</span>
+    </div>
+  </footer>
+</div>
+
+<!-- Add Disposable Child Modal -->
+<div class="overlay" id="famChildModal">
+  <div class="modal result-modal">
+    <div class="card-hd">
+      <h2 id="famChildTitle">新增一次性子账号去做跑付</h2>
+      <button class="sm" onclick="closeModal('#famChildModal')">关闭</button>
+    </div>
+    <input type="hidden" id="famChildParentId">
+    <div class="hint" id="famChildHint" style="margin-bottom:8px"></div>
+    <div class="field">
+      <label for="famChildBatch">粘贴一次性子账号 RT（支持 1//... 或 邮箱----1//...，每行一条，将自动验活并推上台子跑付）</label>
+      <textarea id="famChildBatch" class="cred-textarea mono" rows="4" spellcheck="false" placeholder="child1@gmail.com----1//0eXXXX...&#10;child2@gmail.com----1//0eYYYY..."></textarea>
+    </div>
+    <div class="field">
+      <label for="famChildNote">备注（可选）</label>
+      <input id="famChildNote" autocomplete="off" placeholder="留空自动标为「一次性子号[母号]」">
+    </div>
+    <div class="hint" style="margin-bottom:10px;color:#fcd34d">⚡ 一次性子账号特性：跑完额度或封号/禁用后将永久淘汰并立刻释放母账号家庭组坑位，绝不进入 5h 冷却回池；若母号还有余量会立即提醒继续加新子号！</div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="sm" onclick="closeModal('#famChildModal')">取消</button>
+      <button class="gold" id="btnFamChildSubmit" onclick="submitDisposableChildren()">🚀 验活并上台子跑付</button>
+    </div>
+  </div>
+</div>
+
+<!-- Family 29-Model Verify Modal -->
+<div class="overlay" id="famVerifyModal">
+  <div class="modal result-modal">
+    <div class="card-hd">
+      <h2 id="famVerifyTitle">验证全部 29 个模型可用性</h2>
+      <button class="sm" onclick="closeModal('#famVerifyModal')">关闭</button>
+    </div>
+    <input type="hidden" id="famVerifyParentId">
+    <div class="hint" id="famVerifyHint" style="margin-bottom:10px"></div>
+    <div class="field">
+      <label for="famVerifyRT">临时验证 RT（如母号已绑定 RT 或已有在役子号，可留空自动使用）</label>
+      <input id="famVerifyRT" class="mono" autocomplete="off" spellcheck="false" placeholder="留空自动取母号 RT 或在役子号 RT，也可手动粘贴任意 1//...">
+    </div>
+    <div id="famVerifyOutput" style="margin:10px 0"></div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="sm" onclick="closeModal('#famVerifyModal')">关闭</button>
+      <button class="primary" id="btnFamVerifyRun" onclick="runFamily29ModelVerify()">🔍 开始全量验证 29 个模型</button>
+    </div>
+  </div>
+</div>
+
+<!-- Result Modal -->
+<div class="overlay" id="resultModal">
+  <div class="modal result-modal">
+    <div class="card-hd">
+      <h2 id="resultTitle">详情</h2>
+      <button class="sm" onclick="closeModal('#resultModal')">关闭</button>
+    </div>
+    <div id="resultBody"></div>
+    <div class="actions" style="justify-content:flex-end;margin-top:12px">
+      <button class="primary" onclick="closeModal('#resultModal')">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
