@@ -1,6 +1,6 @@
 //go:build windows
 
-// google转发管理 v1.2.0 — Open Source Unrestricted Local Edition (MIT).
+// google转发管理 v1.3.0 — Open Source Unrestricted Local Edition (MIT).
 // Zero login, zero quota limits, zero card keys, zero cloud dependencies.
 // Unlimited automatic concurrent isolated Chrome windows + direct custom HTTP/SOCKS5/Webshare proxy IP login.
 // Anyone can extract unlimited Google Antigravity refresh tokens, run a local
@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.2.0"
+var HelperVersion = "1.3.0"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -252,7 +252,11 @@ func main() {
 	vaultPathFlag := flag.String("vault", "", "Optional custom DPAPI vault file path")
 	clientIDFlag := flag.String("client-id", "", "Optional Google OAuth Client ID (or set AG_OAUTH_CLIENT_ID)")
 	clientSecFlag := flag.String("client-secret", "", "Optional Google OAuth Client Secret (or set AG_OAUTH_CLIENT_SECRET)")
+	cleanupBakFlag := flag.String("cleanup-bak", "", "Internal flag: remove previous .exe.bak after self-update")
 	flag.Parse()
+	if *cleanupBakFlag != "" {
+		cleanupOldUpdateBackup(*cleanupBakFlag)
+	}
 	if strings.TrimSpace(*clientIDFlag) != "" && strings.TrimSpace(*clientSecFlag) != "" {
 		setActiveOAuthClient(*clientIDFlag, *clientSecFlag)
 		agOAuthClientFromEnv = true
@@ -304,6 +308,12 @@ func main() {
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	ln, err := listenLoopbackExclusive(*port)
+	if err != nil && *cleanupBakFlag != "" {
+		for attempt := 0; attempt < 24 && err != nil; attempt++ {
+			time.Sleep(250 * time.Millisecond)
+			ln, err = listenLoopbackExclusive(*port)
+		}
+	}
 	if err != nil {
 		if running, info := probeExistingHelper(addr); running {
 			if !*headless {
@@ -374,6 +384,7 @@ func main() {
 	fm := newFamilyManager(vault, pm, bykey, *proxy)
 	pm.Start()
 	var desktopWinPtr atomic.Pointer[DesktopAppWindow]
+	var triggerUpdateShutdown func()
 
 	listenPort := *port
 	mux := http.NewServeMux()
@@ -562,6 +573,77 @@ func main() {
 				"bykey":                     vault.GetBykeyConfigView(),
 				"bykey_site_status":         bykey.LastSiteStatus(),
 			})
+			return
+
+		case "/api/local/update/check":
+			if r.Method != http.MethodGet && r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, checkForUpdatesLocal(*proxy))
+			return
+
+		case "/api/local/update/apply":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var discard map[string]any
+			if !readJSON(w, r, &discard) {
+				return
+			}
+			res, uErr := applySelfUpdateWindows(vault, *proxy, listenPort, *headless, mgr.MaxConcurrent(), *vaultPathFlag, triggerUpdateShutdown)
+			if uErr != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": uErr.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, res)
+			return
+
+		case "/api/local/vault/export-bundle":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				Passphrase string `json:"passphrase"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			data, counts, bErr := vault.ExportPortableBundle(body.Passphrase)
+			if bErr != nil {
+				writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": bErr.Error()})
+				return
+			}
+			fname := fmt.Sprintf("google-rt-backup-v%s-%s.kpbackup.json", HelperVersion, time.Now().Format("20060102-150405"))
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":        true,
+				"filename":  fname,
+				"encrypted": strings.TrimSpace(body.Passphrase) != "",
+				"counts":    counts,
+				"content":   string(data),
+			})
+			return
+
+		case "/api/local/vault/merge-import":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				Payload    string `json:"payload"`
+				Passphrase string `json:"passphrase"`
+			}
+			if !readJSONLimit(w, r, &body, 16<<20) {
+				return
+			}
+			rep, mErr := vault.MergeImportPayload(body.Payload, body.Passphrase)
+			if mErr != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": mErr.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, rep)
 			return
 
 		case "/api/local/bykey/site-status":
@@ -2242,6 +2324,7 @@ func main() {
 			cancel()
 		})
 	}
+	triggerUpdateShutdown = shutdownAll
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

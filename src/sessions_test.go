@@ -1180,6 +1180,103 @@ func TestGoogleValidationURLAllowlistAndValidationHealthStatus(t *testing.T) {
 	}
 }
 
+func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
+	if compareSemver("1.3.0", "1.2.9") != 1 || compareSemver("1.10.0", "1.3.0") != 1 || compareSemver("v1.3.0", "1.3.0") != 0 || compareSemver("1.2.0", "1.3.0") != -1 {
+		t.Fatalf("compareSemver failed basic ordering checks")
+	}
+	if !isAllowedOSSUpdateDownloadURL("https://raw.githubusercontent.com/jiuxukeji/google-rt-manager/main/releases/google.exe") {
+		t.Fatalf("expected official raw.githubusercontent.com repo URL to be allowed")
+	}
+	for _, bad := range []string{
+		"http://github.com/jiuxukeji/google-rt-manager/releases/latest.exe",
+		"https://github.com/evil/google-rt-manager/releases/latest.exe",
+		"https://evil.example.com/jiuxukeji/google-rt-manager/latest.exe",
+		"",
+	} {
+		if isAllowedOSSUpdateDownloadURL(bad) {
+			t.Fatalf("expected unsafe update URL %q to be rejected", bad)
+		}
+	}
+
+	v1, err := openLocalVault(filepath.Join(t.TempDir(), "src_vault.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = v1.UpsertAccount(LocalOAuthAccount{
+		Email:        "mom@gmail.com",
+		RefreshToken: "1//0g_mom_v1_token",
+		AccountRole:  "parent",
+		Note:         "原始母号备注",
+		TierTag:      "ultra5x",
+	})
+	_, _ = v1.UpsertAccount(LocalOAuthAccount{
+		Email:        "kid1@gmail.com",
+		RefreshToken: "1//0g_kid1_token",
+		AccountRole:  "child",
+		Note:         "子号1",
+	})
+	_, _, _ = v1.UpsertFamilyParent(FamilyParentAccount{
+		Email:       "mom@gmail.com",
+		TierLabel:   "ultra5x",
+		Note:        "主力母号",
+		ParentRT:    "1//0g_mom_v1_token",
+		MaxChildren: 5,
+	})
+
+	encBytes, counts, err := v1.ExportPortableBundle("StrongPass#2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["accounts"] != 2 || counts["family_parents"] != 1 {
+		t.Fatalf("unexpected export counts: %+v", counts)
+	}
+	if strings.Contains(string(encBytes), "1//0g_mom_v1_token") {
+		t.Fatalf("SECURITY FAILURE: encrypted backup leaked plaintext RT!")
+	}
+
+	v2, err := openLocalVault(filepath.Join(t.TempDir(), "dst_vault.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = v2.UpsertAccount(LocalOAuthAccount{
+		Email:        "existing@gmail.com",
+		RefreshToken: "1//0g_existing_stay",
+		AccountRole:  "child",
+	})
+	if _, err := v2.MergeImportPayload(string(encBytes), "WrongPass"); err == nil {
+		t.Fatalf("expected wrong passphrase to fail decryption")
+	}
+	rep, err := v2.MergeImportPayload(string(encBytes), "StrongPass#2026")
+	if err != nil {
+		t.Fatalf("MergeImportPayload encrypted failed: %v", err)
+	}
+	if rep.AccountsAdded != 2 || rep.FamilyAdded != 1 || rep.BackupPath == "" {
+		t.Fatalf("unexpected merge report: %+v", rep)
+	}
+	if len(v2.ListAccounts(false)) != 3 {
+		t.Fatalf("expected 3 total accounts after non-destructive merge, got %d", len(v2.ListAccounts(false)))
+	}
+
+	batchTxt := "mom@gmail.com----1//0g_mom_v2_refreshed----child----ultra20x----升级备注\nnewkid@gmail.com----1//0g_newkid_01----child----pro----新子号"
+	rep2, err := v2.MergeImportPayload(batchTxt, "")
+	if err != nil {
+		t.Fatalf("MergeImportPayload batch text failed: %v", err)
+	}
+	if rep2.AccountsUpdated != 1 || rep2.AccountsAdded != 1 {
+		t.Fatalf("expected updated=1 added=1, got %+v", rep2)
+	}
+	var foundMom *LocalAccountView
+	for _, a := range v2.ListAccounts(false) {
+		if a.Email == "mom@gmail.com" {
+			cp := a
+			foundMom = &cp
+		}
+	}
+	if foundMom == nil || foundMom.AccountRole != "parent" || !foundMom.Locked || foundMom.TierTag != "ultra20x" || foundMom.Note != "升级备注" {
+		t.Fatalf("locked parent MUST stay locked parent while updating RT/tier/note in-place, got %+v", foundMom)
+	}
+}
+
 func itoaPort(p int) string {
 	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }

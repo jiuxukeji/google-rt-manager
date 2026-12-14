@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.2.0 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.0 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,8 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.2.0 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.3.0 · ∞ 无限制</span>
+          <button class="soft sm" id="btnCheckUpdate" onclick="openUpdateModal()" title="检查在线新版并一键原地更新（100% 保留本地账号、锁定母号与配置）">⬆ 检查更新</button>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
       </header>
@@ -596,6 +597,7 @@
               <button class="soft sm" id="bRefAll" onclick="refreshAllAccounts()">快速验活</button>
               <button class="gold sm" onclick="exportLocalAsBykeyJSON()">导出 agy.bykey.ai 批量 JSON</button>
               <button class="danger sm" onclick="cleanupRevoked()">清理失效</button>
+              <button class="primary sm" onclick="openBackupModal()" title="导出完整迁移包，或增量合并导入/原地更新账号（绝不清空原有数据）">📦 备份 / 增量合并</button>
               <button class="sm" onclick="exportCsv()">导出 CSV</button>
             </div>
           </div>
@@ -745,7 +747,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.2.0 MIT Open Source</span>
+      <span class="sb-item mono">v1.3.0 MIT Open Source</span>
     </div>
   </footer>
 </div>
@@ -843,6 +845,60 @@
       <button class="sm" onclick="closeModal('#bykeyBatchModal')">关闭</button>
       <button class="soft sm" id="btnBkGenJson" onclick="runBykeyBatch(true)">📋 仅生成并复制标准批量 JSON</button>
       <button class="gold" id="btnBkSubmitBatch" onclick="runBykeyBatch(false)">🚀 直接调用 Open API 批量提交上号</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-Place Software Self-Update Modal -->
+<div class="overlay" id="updateModal">
+  <div class="modal" style="max-width:520px">
+    <div class="card-hd">
+      <h2>⬆ 在线检查与一键原地更新迭代</h2>
+      <button class="sm" onclick="closeModal('#updateModal')">关闭</button>
+    </div>
+    <div class="hint" style="margin-bottom:10px;color:#34d399;line-height:1.6">
+      ✓ <b>数据零丢失承诺</b>：原地替换仅更新程序本身，<b>100% 保留</b>你本机全部账号 RT、已锁定母账号、母子家庭组、台子号池与代理配置（替换前自动在 <code>backups/</code> 备份 DPAPI 加密库）。
+    </div>
+    <div id="updStatusBox" class="code-box" style="white-space:pre-wrap;margin-bottom:12px">正在检查最新版本…</div>
+    <div class="actions" style="justify-content:space-between">
+      <button class="sm soft" id="btnUpdRecheck" onclick="checkUpdatesUI(false)">🔄 重新检查</button>
+      <div class="actions">
+        <button class="sm" onclick="closeModal('#updateModal')">稍后再说</button>
+        <button class="gold" id="btnUpdApply" onclick="applySelfUpdateNow()" style="display:none">🚀 立即原地更新并重启</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Portable Backup & Non-Destructive Incremental Merge Modal -->
+<div class="overlay" id="backupModal">
+  <div class="modal result-modal" style="max-width:600px">
+    <div class="card-hd">
+      <h2>📦 完整数据备份 / 增量合并导入（原地更新不删旧数据）</h2>
+      <button class="sm" onclick="closeModal('#backupModal')">关闭</button>
+    </div>
+    <div style="background:#0c1424;border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px">
+      <div style="font-size:12.5px;font-weight:600;color:#7dd3fc;margin-bottom:6px">① 导出完整本地数据迁移包（含账号 RT、母/子角色、锁定状态、家庭组、号池、自定义代理）</div>
+      <div class="actions">
+        <input id="bkExportPass" type="password" autocomplete="new-password" placeholder="可选加密口令（留空导出明文 JSON，填口令则 AES-256-GCM 加密）" style="flex:1">
+        <button class="primary sm" id="btnBkExport" onclick="exportVaultBundle()">💾 导出完整备份</button>
+      </div>
+    </div>
+    <div style="background:#0c1424;border:1px solid var(--line);border-radius:8px;padding:12px">
+      <div style="font-size:12.5px;font-weight:600;color:#4ade80;margin-bottom:4px">② 增量合并导入 / 原地迭代更新（绝不清空原有数据，绝不解锁已锁定的母账号）</div>
+      <div class="hint" style="margin-bottom:8px;line-height:1.55">
+        支持直接导入 <code>.kpbackup.json</code> 备份文件、JSON 账号数组，或批量文本行（<code>邮箱----1//RT----parent/child----档位----备注</code>）。同邮箱账号将自动<b>原地更新</b> RT 与非空备注/档位，合并前自动留档备份。
+      </div>
+      <div class="actions" style="margin-bottom:8px">
+        <input id="bkImportFile" type="file" accept=".json,.kpbackup,.txt" onchange="loadBackupFileIntoBox(this)" style="flex:1;padding:5px">
+        <input id="bkImportPass" type="password" autocomplete="off" placeholder="加密备份口令（未加密留空）" style="width:200px">
+      </div>
+      <textarea id="bkImportText" class="cred-textarea mono" rows="5" spellcheck="false" autocomplete="off" placeholder="可选择上方备份文件，或直接粘贴 JSON / 批量文本行：&#10;mom@gmail.com----1//0gXXXX...----parent----ultra5x----主母号&#10;kid@gmail.com----1//0gYYYY...----child----pro----子号01"></textarea>
+      <div id="bkMergeOut" style="margin-top:8px"></div>
+      <div class="actions" style="justify-content:flex-end;margin-top:10px">
+        <button class="sm" onclick="$('#bkImportText').value='';$('#bkMergeOut').innerHTML=''">清空</button>
+        <button class="gold" id="btnBkMerge" onclick="runVaultMergeImport()">🔄 执行增量合并更新</button>
+      </div>
     </div>
   </div>
 </div>

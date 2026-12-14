@@ -2295,6 +2295,141 @@ async function ackFamilyAlert(id){
   await loadFamilyOverview();
 }
 
+// ---------- In-Place Self-Updater & Non-Destructive Incremental Merge Backup ----------
+let LAST_UPDATE_INFO=null;
+async function checkUpdatesUI(silent){
+  const box=$('#updStatusBox');
+  const applyBtn=$('#btnUpdApply');
+  const topBtn=$('#btnCheckUpdate');
+  if(!silent&&box)box.textContent='正在向更新通道检查最新版本…';
+  if(!silent&&applyBtn)applyBtn.style.display='none';
+  try{
+    const d=await api('/api/local/update/check');
+    LAST_UPDATE_INFO=d;
+    if(!d.ok){
+      if(!silent&&box)box.textContent='⚠ 检查更新失败\n通道：'+(d.channel_label||'-')+'\n当前版本：v'+(d.current_version||'-')+'\n原因：'+(d.error||'未知错误');
+      return d;
+    }
+    if(d.has_update){
+      if(topBtn){topBtn.className='gold sm';topBtn.textContent='⬆ 发现新版 v'+d.latest_version;}
+      if(box){
+        const mb=d.size?((d.size/1048576).toFixed(2)+' MB'):'-';
+        box.textContent='🎉 发现新版本！可直接一键原地更新，原有账号与配置全部保留。\n\n'+
+          '更新通道：'+(d.channel_label||d.channel)+'\n'+
+          '当前版本：v'+d.current_version+'  →  最新版本：v'+d.latest_version+'\n'+
+          '文件大小：'+mb+' · SHA-256: '+(d.sha256_short||'-')+'…\n'+
+          (d.published_at?('发布时间：'+fmtTime(d.published_at)+'\n'):'')+
+          (d.notes?('\n更新说明：\n'+d.notes):'');
+      }
+      if(applyBtn){applyBtn.style.display='inline-flex';applyBtn.disabled=false;applyBtn.textContent='🚀 立即原地更新到 v'+d.latest_version+' 并重启';}
+    }else{
+      if(topBtn){topBtn.className='soft sm';topBtn.textContent='⬆ 检查更新';}
+      if(box){
+        box.textContent='✓ 当前已是最新版本！\n\n'+
+          '更新通道：'+(d.channel_label||d.channel)+'\n'+
+          '当前版本：v'+d.current_version+' · 云端最新：v'+(d.latest_version||d.current_version)+'\n'+
+          (d.notes?('\n版本说明：\n'+d.notes):'');
+      }
+      if(applyBtn)applyBtn.style.display='none';
+    }
+    return d;
+  }catch(e){
+    if(!silent&&box)box.textContent='✗ 检查更新异常：'+e.message;
+    return null;
+  }
+}
+
+function openUpdateModal(){
+  openModal('#updateModal');
+  checkUpdatesUI(false);
+}
+
+async function applySelfUpdateNow(){
+  const btn=$('#btnUpdApply');
+  const box=$('#updStatusBox');
+  if(!btn)return;
+  btn.disabled=true;btn.textContent='正在下载、SHA-256 校验并自动备份数据…';
+  if(box)box.textContent='⏳ 正在下载新版程序并校验 SHA-256 完整性（同时自动备份本地 DPAPI 账号库），请勿关闭窗口…';
+  try{
+    const d=await jpost('/api/local/update/apply',{});
+    if(!d.ok)throw new Error(d.error||'原地更新失败');
+    if(box)box.textContent='✓ '+(d.message||'已完成原地更新，正在自动重启…')+(d.backup_path?('\n已自动备份至：'+d.backup_path):'');
+    toast(d.message||'已完成原地更新，软件将自动重启到新版！','ok');
+    const targetVer=d.target_version||'';
+    setTimeout(()=>{
+      const tmr=setInterval(async()=>{
+        try{
+          const h=await api('/health');
+          if(h&&h.ok&&(!targetVer||h.version===targetVer)){
+            clearInterval(tmr);
+            location.reload();
+          }
+        }catch{}
+      },900);
+    },1400);
+  }catch(e){
+    if(box)box.textContent='✗ 更新中止（原程序与全部本地数据均完好未改动）：\n'+e.message;
+    toast(e.message,'err');
+    btn.disabled=false;btn.textContent='🚀 重试原地更新';
+  }
+}
+
+function openBackupModal(){
+  $('#bkMergeOut').innerHTML='';
+  openModal('#backupModal');
+}
+
+function loadBackupFileIntoBox(input){
+  const f=input&&input.files&&input.files[0];
+  if(!f)return;
+  const rd=new FileReader();
+  rd.onload=()=>{
+    $('#bkImportText').value=String(rd.result||'');
+    toast('已读取文件 '+f.name+'，点击「执行增量合并更新」即可原地合并','info');
+  };
+  rd.readAsText(f,'utf-8');
+}
+
+async function exportVaultBundle(){
+  const btn=$('#btnBkExport');
+  btn.disabled=true;btn.textContent='导出中…';
+  try{
+    const pass=($('#bkExportPass')?.value||'').trim();
+    const d=await jpost('/api/local/vault/export-bundle',{passphrase:pass});
+    if(!d.ok)throw new Error(d.error||'导出失败');
+    const blob=new Blob([d.content||''],{type:'application/json;charset=utf-8'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download=d.filename||'google-rt-backup.kpbackup.json';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+    const c=d.counts||{};
+    toast('✓ 已导出完整'+(d.encrypted?'加密':'')+'备份：账号 '+(c.accounts||0)+' · 家庭组 '+(c.family_parents||0)+' · 号池 '+(c.platform_pool||0),'ok');
+  }catch(e){toast(e.message,'err');}
+  btn.disabled=false;btn.textContent='💾 导出完整备份';
+}
+
+async function runVaultMergeImport(){
+  const txt=($('#bkImportText')?.value||'').trim();
+  if(!txt){toast('请先选择备份文件或粘贴要合并更新的账号内容','err');return;}
+  const pass=($('#bkImportPass')?.value||'').trim();
+  const btn=$('#btnBkMerge');
+  const out=$('#bkMergeOut');
+  btn.disabled=true;btn.textContent='正在备份并增量合并…';
+  try{
+    const d=await jpost('/api/local/vault/merge-import',{payload:txt,passphrase:pass});
+    if(!d.ok)throw new Error(d.error||'合并导入失败');
+    out.innerHTML='<div class="b valid" style="display:block;padding:8px 10px;line-height:1.55">'+escHtml(d.message)+
+      (d.skipped_invalid?('（跳过无效行 '+d.skipped_invalid+'）'):'')+'</div>';
+    toast(d.message,'ok');
+    await Promise.all([loadLocalDashboard(),loadProxyConfig(),loadPlatformState(),loadFamilyOverview()]);
+  }catch(e){
+    out.innerHTML='<div class="err-txt">✗ '+escHtml(e.message)+'</div>';
+    toast(e.message,'err');
+  }
+  btn.disabled=false;btn.textContent='🔄 执行增量合并更新';
+}
+
 async function boot(){
   initAgVerifyMode();
   syncCredQueueFromInput();
@@ -2308,6 +2443,7 @@ async function boot(){
       syncCredQueueFromInput();
     }
     await Promise.all([loadLocalDashboard(),loadProxyConfig(),loadPlatformState(),loadFamilyOverview(),pollSessions()]);
+    checkUpdatesUI(true).catch(()=>{});
   }catch(e){
     toast('初始化本地控制台失败：'+e.message,'err');
   }
