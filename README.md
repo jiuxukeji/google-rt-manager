@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.1.2）
+# google转发管理（开源免费无限版 · v1.1.3）
 
-[![Version: v1.1.2](https://img.shields.io/badge/Version-v1.1.2-0ea5e9.svg)](#)
+[![Version: v1.1.3](https://img.shields.io/badge/Version-v1.1.3-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
@@ -21,7 +21,8 @@
 ### 2. ∞ 无限制自动并发窗口（v1.0.1 全面解除上限）
 - **默认无限并发**：v1.0.1 默认开启 **`∞ 无限制自动并发窗口`**（也可在右上角按机器配置自由切换 5 / 10 / 20 / 50 限流档位）；
 - **一键全队列拉起**：粘贴批量账号队列后点击 **「🚀 一键全部自动并发开窗」**，系统自动错峰并发拉起全部独立隔离 Chrome 窗口并自动平铺排布；
-- **内核级零残留隔离**：每个窗口拥有独立临时 `--user-data-dir`、独占回环 OAuth 回调端口（固定池用满自动扩展系统临时端口，永不枯竭）与独立 **Win32 Job Object（`KILL_ON_JOB_CLOSE`）**，超时或关闭软件瞬间由 Windows 内核强清整棵浏览器进程树与缓存，零僵尸进程、零 Cookie 串号。
+- **默认不自动关闭谷歌浏览器 & 随时一键重新打开（v1.1.3 新增）**：授权完成、模型探活异常（如 `0/2`）或超 5 分钟等待期时，默认**保留隔离 Chrome 窗口、登录态与专属代理转发**；任意窗口卡片均提供 **「🌐 重新打开浏览器」**（置顶或用原登录态/代理重开）、**「🔄 重新授权提取 RT」**（保留已登录态直接再提 RT）与手动 **「关闭浏览器」** 按钮；
+- **内核级零残留隔离**：每个窗口拥有独立临时 `--user-data-dir`、独占回环 OAuth 回调端口（固定池用满自动扩展系统临时端口，永不枯竭）与独立 **Win32 Job Object（`KILL_ON_JOB_CLOSE`）**，仅在手动关闭或退出程序时由 Windows 内核强清整棵浏览器进程树与缓存，零僵尸进程、零 Cookie 串号。
 
 ### 3. 直接接入任意代理 IP 进入登录（HTTP / SOCKS5 / 账密 · 零弹窗）
 - **全格式直连即用**：无需安装任何 Chrome 扩展，原生内置本机透明认证转发器（支持 HTTP CONNECT + RFC 1928/1929 SOCKS5 远程 DNS 解析），Chrome **绝不弹出代理账密验证框**：
@@ -71,7 +72,7 @@
 
 ## 📊 两种免费形态对比
 
-| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.2`） |
+| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.3`） |
 | :--- | :---: | :---: |
 | 零登录 / 零卡密 / 无限次提取 RT | ✅ 支持（浏览器纯 JS PKCE S256） | ✅ 支持（自动监听本地回调免粘贴） |
 | **∞ 无限制自动并发隔离 Chrome 窗口** | 手动多开浏览器 | ✅ **默认 ∞ 无限制自动并发 + Win32 Job 清理** |
@@ -92,7 +93,7 @@
 4. 支持实时 2FA 计算、母子家庭组额度追踪，以及一键导出 **CLIProxyAPI JSON / CSV**。
 
 ### 方式 B：下载无限制开源 `google转发管理.exe`（Windows 10/11 x64）
-1. 前往本仓库 **[Releases (v1.1.2)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
+1. 前往本仓库 **[Releases (v1.1.3)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
 2. **双击直接运行**（无需任何运行库或补丁），自动弹出独立桌面控制台（`http://127.0.0.1:5399/`）；
 3. 首次在界面 **「⚙ Google OAuth 客户端配置」** 填入 `Client ID` 与 `Client Secret`（DPAPI 加密保存于本机），或启动时通过 `--client-id` / `--client-secret` 或环境变量 `AG_OAUTH_CLIENT_ID` / `AG_OAUTH_CLIENT_SECRET` 传入；
 4. 支持以下常用代理直连格式（授权台单条直填 / 批量队列尾列 / 自定义代理池通用）：

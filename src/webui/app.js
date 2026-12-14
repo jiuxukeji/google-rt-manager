@@ -310,6 +310,7 @@ async function startAgRealLogin(opts){
   const guidedFlow=$('#agGuidedFlow')?$('#agGuidedFlow').checked:true;
   const autoPilot=$('#agAutoPilot')?$('#agAutoPilot').checked:true;
   const useProxy=$('#agUseProxy')?$('#agUseProxy').checked:true;
+  const keepBrowserOpen=$('#agKeepBrowser')?$('#agKeepBrowser').checked:true;
   const verifyMode=getAgVerifyMode();
   const flowMode=(guidedFlow&&autoOpen)?'guided':'direct';
   const cred=(opts&&opts.cred)||popNextCredFromQueue()||null;
@@ -321,6 +322,7 @@ async function startAgRealLogin(opts){
       tier_tag:tierTag,
       auto_open:autoOpen,
       auto_pilot:autoPilot,
+      keep_browser_open:keepBrowserOpen,
       flow_mode:flowMode,
       verify_mode:verifyMode,
       use_proxy:useProxy,
@@ -403,7 +405,7 @@ async function pollSessions(){
     const active=Number(data.active_count||0);
     const maxConc=Number(data.max_concurrent??0);
     updateSlotBtns(active,maxConc);
-    if($('#agSlotSummary'))$('#agSlotSummary').textContent=maxConc===0?('运行中 '+active+' 个窗口 · ∞ 无限制自动并发（5 分钟超时自动回收）'):('运行中 '+active+' / '+maxConc+'（5 分钟超时自动回收）');
+    if($('#agSlotSummary'))$('#agSlotSummary').textContent=maxConc===0?('运行中 '+active+' 个窗口 · ∞ 无限制自动并发（默认不自动关闭谷歌浏览器 · 支持随时重新打开）'):('运行中 '+active+' / '+maxConc+'（默认不自动关闭谷歌浏览器 · 支持随时重新打开）');
     const wrap=$('#agSessionsWrap');
     if(wrap)wrap.style.display=list.length?'block':'none';
     renderSessions(list);
@@ -512,9 +514,12 @@ function renderSessions(list){
       row2.appendChild(el('span',tCls,'⏱ 剩余 '+fmtCountdown(s.remaining_sec)));
       if(s.auto_pilot)row2.appendChild(el('span','autopilot-pill',isPaused?'⏸ 等你完成验证':'🤖 智能托管中'));
     }else if(s.stage==='timeout'){
-      row2.appendChild(el('span','sess-timer crit','已超 5 分钟 · 进程与缓存已回收'));
+      row2.appendChild(el('span','sess-timer crit',s.browser_open?'已超 5 分钟等待期 · 浏览器与登录态已保留':'已超 5 分钟 · 进程与缓存已回收'));
     }else if(s.result_text){
       row2.appendChild(el('span','hint',s.result_text));
+    }
+    if(!s.active&&s.browser_open){
+      row2.appendChild(el('span','b valid','🌐 浏览器保持打开'));
     }
     card.appendChild(row2);
 
@@ -544,15 +549,50 @@ function renderSessions(list){
       }else if(s.stage==='waiting'&&s.auth_url){
         const b1=el('button','sm primary','复制授权链接');b1.onclick=()=>copyText(s.auth_url,'授权链接已复制');ops.appendChild(b1);
       }
+      const bRe=el('button','sm soft','🌐 重新打开浏览器');
+      bRe.title='若谷歌浏览器被最小化或误关，点击前置或用原登录态重新打开';
+      bRe.onclick=()=>reopenSession(s.session_id,'browser');
+      ops.appendChild(bRe);
       if(s.auto_open&&(s.stage==='login_google'||s.stage==='verify_cloudshell'||s.stage==='waiting')){
         const ap=el('button','sm '+(s.auto_pilot?'':'primary'),s.auto_pilot?'暂停托管':'恢复托管');
         ap.onclick=()=>toggleAutoPilot(s.session_id,!s.auto_pilot);ops.appendChild(ap);
       }
-      const cc=el('button','sm danger','取消并清进程');cc.onclick=()=>cancelSession(s.session_id);ops.appendChild(cc);
+      const cc=el('button','sm danger','关闭并清理');cc.onclick=()=>cancelSession(s.session_id);ops.appendChild(cc);
+      card.appendChild(ops);
+    }else{
+      const ops=el('div','actions');
+      const bOpen=el('button','sm primary','🌐 重新打开浏览器');
+      bOpen.title='前置当前保留的谷歌浏览器，或使用原账号登录缓存与代理重新打开';
+      bOpen.onclick=()=>reopenSession(s.session_id,'browser');
+      ops.appendChild(bOpen);
+
+      const bReauth=el('button','sm gold','🔄 重新授权提取 RT');
+      bReauth.title='保留原谷歌浏览器登录态与代理，重新开启本地授权回调并提取 RT/验模型';
+      bReauth.onclick=()=>reopenSession(s.session_id,'reauth');
+      ops.appendChild(bReauth);
+
+      if(s.browser_open){
+        const bClose=el('button','sm danger','关闭浏览器');
+        bClose.title='仅在你手动点击时关闭该谷歌浏览器窗口并清理临时缓存';
+        bClose.onclick=()=>cancelSession(s.session_id);
+        ops.appendChild(bClose);
+      }
       card.appendChild(ops);
     }
     grid.appendChild(card);
   }
+}
+
+async function reopenSession(sessionId,mode){
+  try{
+    const d=await jpost('/session/reopen',{session_id:sessionId,mode:mode||'browser'});
+    if(mode==='reauth'){
+      delete AG_DONE_NOTIFIED[sessionId];
+      ensurePoller();
+    }
+    toast(d.message||(mode==='reauth'?'已重新开启授权并在原浏览器打开':'已重新打开谷歌浏览器'),'ok');
+    await pollSessions();
+  }catch(e){toast('重新打开失败：'+e.message,'err');}
 }
 
 async function autoFillHelper(sessionId,field){

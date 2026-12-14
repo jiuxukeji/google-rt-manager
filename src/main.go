@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.2"
+const HelperVersion = "1.1.3"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -1896,6 +1896,30 @@ func main() {
 			}
 			writeJSON(w, r, http.StatusOK, map[string]any{
 				"ok":      true,
+				"session": v,
+			})
+			return
+
+		case "/session/reopen":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				SessionID string `json:"session_id"`
+				Mode      string `json:"mode"` // browser|reauth
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			v, msg, err := mgr.ReopenSession(strings.TrimSpace(body.SessionID), body.Mode)
+			if err != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":      true,
+				"message": msg,
 				"session": v,
 			})
 			return

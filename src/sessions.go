@@ -168,6 +168,7 @@ type Session struct {
 	FlowMode         string              `json:"flow_mode"`
 	AutoOpen         bool                `json:"auto_open"`
 	AutoPilot        bool                `json:"auto_pilot"`
+	KeepBrowserOpen  bool                `json:"keep_browser_open"`
 	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
 	PauseReason      string              `json:"pause_reason,omitempty"`
 	CurrentURL       string              `json:"current_url,omitempty"`
@@ -192,6 +193,7 @@ type Session struct {
 	ExpectedState    string              `json:"-"`
 	PKCEVerifier     string              `json:"-"`
 	ActiveProxy      string              `json:"-"`
+	DirectProxyRaw   string              `json:"-"`
 	Creds            *SessionCredentials `json:"-"`
 	proxyForwarder   *sessionProxyForwarder
 	jobHandle        syscall.Handle
@@ -208,6 +210,9 @@ type SessionView struct {
 	FlowMode         string              `json:"flow_mode"`
 	AutoOpen         bool                `json:"auto_open"`
 	AutoPilot        bool                `json:"auto_pilot"`
+	KeepBrowserOpen  bool                `json:"keep_browser_open"`
+	BrowserOpen      bool                `json:"browser_open"`
+	CanReopen        bool                `json:"can_reopen"`
 	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
 	PauseReason      string              `json:"pause_reason,omitempty"`
 	CurrentURL       string              `json:"current_url,omitempty"`
@@ -375,7 +380,7 @@ func (m *SessionManager) pruneOldLocked() {
 	}
 	var finished []finishedItem
 	for id, s := range m.sessions {
-		if !isActiveStage(s.Stage) {
+		if !isActiveStage(s.Stage) && s.jobHandle == 0 && s.proxyForwarder == nil {
 			at := s.CreatedAt
 			if s.FinishedAt != nil {
 				at = *s.FinishedAt
@@ -423,6 +428,9 @@ func (m *SessionManager) toViewLocked(s *Session) SessionView {
 		FlowMode:         s.FlowMode,
 		AutoOpen:         s.AutoOpen,
 		AutoPilot:        s.AutoPilot,
+		KeepBrowserOpen:  s.KeepBrowserOpen,
+		BrowserOpen:      s.jobHandle != 0,
+		CanReopen:        true,
 		PausedForCaptcha: s.PausedForCaptcha,
 		PauseReason:      s.PauseReason,
 		CurrentURL:       s.CurrentURL,
@@ -498,18 +506,19 @@ func (m *SessionManager) Prepare(autoOpen bool, note, tierTag string, creds *Ses
 	}
 
 	s := &Session{
-		ID:         sid,
-		Slot:       slot,
-		Port:       port,
-		Stage:      "prepared",
-		AutoOpen:   autoOpen,
-		Note:       note,
-		TierTag:    tierTag,
-		CreatedAt:  now,
-		DeadlineAt: now.Add(m.timeout),
-		ProfileDir: profileDir,
-		Creds:      cleanCreds,
-		listener:   ln,
+		ID:              sid,
+		Slot:            slot,
+		Port:            port,
+		Stage:           "prepared",
+		AutoOpen:        autoOpen,
+		KeepBrowserOpen: true, // Default: never auto-close Google Chrome; user can keep using or reopen anytime!
+		Note:            note,
+		TierTag:         tierTag,
+		CreatedAt:       now,
+		DeadlineAt:      now.Add(m.timeout),
+		ProfileDir:      profileDir,
+		Creds:           cleanCreds,
+		listener:        ln,
 	}
 
 	// Hard lifecycle timer: if not finished within 5 minutes, reclaim port,
@@ -531,24 +540,34 @@ func (m *SessionManager) reclaimTimeout(sessionID string) {
 		return
 	}
 	now := time.Now()
+	keepBrowser := s.KeepBrowserOpen
 	s.Stage = "timeout"
-	s.Error = "超过 5 分钟未完成登录与验证，已自动关闭回调端口、清理浏览器进程并释放窗口席位"
+	if keepBrowser {
+		s.Error = "超过 5 分钟等待期，已释放回调端口（谷歌浏览器与登录态已保留，未自动关闭，可随时点击「重新打开」继续）"
+	} else {
+		s.Error = "超过 5 分钟未完成登录与验证，已自动关闭回调端口、清理浏览器进程并释放窗口席位"
+	}
 	s.Code = ""
 	s.PKCEVerifier = ""
-	if s.Creds != nil {
-		s.Creds.Wipe()
-		s.Creds = nil
-	}
 	s.FinishedAt = &now
 	srv := s.server
 	s.server = nil
 	ln := s.listener
 	s.listener = nil
-	fwd := s.proxyForwarder
-	s.proxyForwarder = nil
-	hJob := s.jobHandle
-	s.jobHandle = 0
-	profileDir := s.ProfileDir
+	var fwd *sessionProxyForwarder
+	var hJob syscall.Handle
+	profileDir := ""
+	if !keepBrowser {
+		if s.Creds != nil {
+			s.Creds.Wipe()
+			s.Creds = nil
+		}
+		fwd = s.proxyForwarder
+		s.proxyForwarder = nil
+		hJob = s.jobHandle
+		s.jobHandle = 0
+		profileDir = s.ProfileDir
+	}
 	delete(m.reservedPort, s.Port)
 	m.mu.Unlock()
 
@@ -563,8 +582,176 @@ func (m *SessionManager) reclaimTimeout(sessionID string) {
 		_ = srv.Shutdown(ctx)
 		cancel()
 	}
-	terminateBrowserJob(hJob)
-	_ = removeProfileDir(profileDir)
+	if !keepBrowser {
+		terminateBrowserJob(hJob)
+		_ = removeProfileDir(profileDir)
+	}
+}
+
+func (m *SessionManager) startCallbackServerLocked(s *Session, port int, expectedState string, ln net.Listener) error {
+	sessionID := s.ID
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth2callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedHostHeader(r.Host, port) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+		if expectedState != "" {
+			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("Invalid OAuth state (CSRF check failed)"))
+				return
+			}
+		}
+		code := strings.TrimSpace(r.URL.Query().Get("code"))
+		if len(code) > 1024 {
+			code = ""
+		}
+		for i := 0; i < len(code); i++ {
+			if code[i] < 0x21 || code[i] > 0x7e {
+				code = ""
+				break
+			}
+		}
+		errParam := strings.TrimSpace(r.URL.Query().Get("error"))
+		if len(errParam) > 64 {
+			errParam = errParam[:64]
+		}
+
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		var srvToClose *http.Server
+		var failedFwd *sessionProxyForwarder
+		var failedJob syscall.Handle
+		cleanupFailedProfile := ""
+		keepBrowser := true
+		var localComplete *localOAuthCompleteParams
+		if exists && isActiveStage(cur.Stage) {
+			keepBrowser = cur.KeepBrowserOpen
+			if code != "" {
+				cur.LoginDetected = true
+				if cur.PKCEVerifier != "" && m.vault != nil {
+					fallbackEmail := ""
+					if cur.Creds != nil {
+						fallbackEmail = cur.Creds.Email
+					}
+					localComplete = &localOAuthCompleteParams{
+						SessionID:     sessionID,
+						Code:          code,
+						Port:          cur.Port,
+						PKCEVerifier:  cur.PKCEVerifier,
+						VerifyMode:    cur.VerifyMode,
+						ActiveProxy:   cur.ActiveProxy,
+						Note:          cur.Note,
+						TierTag:       cur.TierTag,
+						ProxyIP:       cur.ProxyIP,
+						ProxyCountry:  cur.ProxyCountry,
+						ProxyRegion:   cur.ProxyRegion,
+						FallbackEmail: fallbackEmail,
+					}
+					cur.Code = ""
+					cur.PKCEVerifier = ""
+					cur.Stage = "extracting"
+					cur.Error = ""
+					cur.PausedForCaptcha = false
+					cur.PauseReason = ""
+					cur.StepHint = "✓ 已捕获授权码，正在本机换取 RT/AT 并按策略验活入库…"
+				} else {
+					cur.Code = code
+					cur.Stage = "code_received"
+					cur.Error = ""
+				}
+			} else {
+				cur.Stage = "error"
+				if errParam != "" {
+					cur.Error = "Google 拒绝授权: " + errParam
+				} else {
+					cur.Error = "回调缺少 code 参数"
+				}
+				if cur.timer != nil {
+					cur.timer.Stop()
+					cur.timer = nil
+				}
+				now := time.Now()
+				cur.FinishedAt = &now
+				cur.Code = ""
+				cur.PKCEVerifier = ""
+				if !keepBrowser {
+					if cur.Creds != nil {
+						cur.Creds.Wipe()
+						cur.Creds = nil
+					}
+					failedFwd = cur.proxyForwarder
+					cur.proxyForwarder = nil
+					cleanupFailedProfile = cur.ProfileDir
+					failedJob = cur.jobHandle
+					cur.jobHandle = 0
+				}
+				delete(m.reservedPort, cur.Port)
+			}
+			srvToClose = cur.server
+			cur.server = nil
+		}
+		m.mu.Unlock()
+		if failedFwd != nil {
+			failedFwd.Close()
+		}
+		if localComplete != nil {
+			go m.completeLocalOAuthSession(*localComplete)
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if code != "" {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#4ade80">✓ 授权成功（已自动回传）</h2><p>本机引擎已自动捕获授权码，正在本机提取 RT/AT 并加密存入本地账号库。谷歌浏览器窗口不会自动关闭，你可继续操作或手动关闭。</p></body></html>`))
+		} else if keepBrowser {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#f87171">✗ 授权未完成</h2><p>未收到授权码，谷歌浏览器窗口已为您保留，请返回控制台点击「重新授权提取 RT」或继续操作。</p></body></html>`))
+		} else {
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#f87171">✗ 授权未完成</h2><p>未收到授权码，窗口与临时缓存将自动关闭清理，请返回控制台重试。</p></body></html>`))
+		}
+		if srvToClose != nil {
+			go func() {
+				time.Sleep(400 * time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = srvToClose.Shutdown(ctx)
+				cancel()
+			}()
+		}
+		if !keepBrowser && (cleanupFailedProfile != "" || failedJob != 0) {
+			go func(pdir string, hj syscall.Handle) {
+				time.Sleep(1500 * time.Millisecond)
+				terminateBrowserJob(hj)
+				_ = removeProfileDir(pdir)
+			}(cleanupFailedProfile, failedJob)
+		}
+	})
+
+	if ln == nil {
+		var lerr error
+		ln, lerr = listenLoopbackExclusive(port)
+		if lerr != nil {
+			return fmt.Errorf("监听本地回调端口 %d 失败: %v", port, lerr)
+		}
+	}
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	s.server = srv
+	go func() { _ = srv.Serve(ln) }()
+	return nil
 }
 
 func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyOverride, flowMode string, autoPilot bool, upstreamProxy *UpstreamProxySpec) (*SessionView, error) {
@@ -620,170 +807,20 @@ func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyO
 		s.StepHint = "请在浏览器同意授权，回调将自动捕获并提取 RT/AT"
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/oauth2callback", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedHostHeader(r.Host, port) {
-			http.Error(w, "Forbidden Host", http.StatusForbidden)
-			return
-		}
-		if expectedState != "" {
-			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
-			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte("Invalid OAuth state (CSRF check failed)"))
-				return
-			}
-		}
-		code := strings.TrimSpace(r.URL.Query().Get("code"))
-		if len(code) > 1024 {
-			code = ""
-		}
-		for i := 0; i < len(code); i++ {
-			if code[i] < 0x21 || code[i] > 0x7e {
-				code = ""
-				break
-			}
-		}
-		errParam := strings.TrimSpace(r.URL.Query().Get("error"))
-		if len(errParam) > 64 {
-			errParam = errParam[:64]
-		}
-
-		m.mu.Lock()
-		cur, exists := m.sessions[sessionID]
-		var srvToClose *http.Server
-		var failedFwd *sessionProxyForwarder
-		var failedJob syscall.Handle
-		cleanupFailedProfile := ""
-		var localComplete *localOAuthCompleteParams
-		if exists && isActiveStage(cur.Stage) {
-			if code != "" {
-				if cur.PKCEVerifier != "" && m.vault != nil {
-					// Standalone local mode: immediately wipe code & PKCE verifier and extract RT/AT locally in Go!
-					fallbackEmail := ""
-					if cur.Creds != nil {
-						fallbackEmail = cur.Creds.Email
-					}
-					localComplete = &localOAuthCompleteParams{
-						SessionID:     sessionID,
-						Code:          code,
-						Port:          cur.Port,
-						PKCEVerifier:  cur.PKCEVerifier,
-						VerifyMode:    cur.VerifyMode,
-						ActiveProxy:   cur.ActiveProxy,
-						Note:          cur.Note,
-						TierTag:       cur.TierTag,
-						ProxyIP:       cur.ProxyIP,
-						ProxyCountry:  cur.ProxyCountry,
-						ProxyRegion:   cur.ProxyRegion,
-						FallbackEmail: fallbackEmail,
-					}
-					cur.Code = ""
-					cur.PKCEVerifier = ""
-					cur.Stage = "extracting"
-					cur.Error = ""
-					cur.PausedForCaptcha = false
-					cur.PauseReason = ""
-					cur.StepHint = "✓ 已捕获授权码，正在本机换取 RT/AT 并按策略验活入库…"
-				} else {
-					cur.Code = code
-					cur.Stage = "code_received"
-					cur.Error = ""
-				}
-			} else {
-				cur.Stage = "error"
-				if errParam != "" {
-					cur.Error = "Google 拒绝授权: " + errParam
-				} else {
-					cur.Error = "回调缺少 code 参数"
-				}
-				if cur.timer != nil {
-					cur.timer.Stop()
-					cur.timer = nil
-				}
-				now := time.Now()
-				cur.FinishedAt = &now
-				cur.Code = ""
-				cur.PKCEVerifier = ""
-				if cur.Creds != nil {
-					cur.Creds.Wipe()
-					cur.Creds = nil
-				}
-				failedFwd = cur.proxyForwarder
-				cur.proxyForwarder = nil
-				cleanupFailedProfile = cur.ProfileDir
-				failedJob = cur.jobHandle
-				cur.jobHandle = 0
-				delete(m.reservedPort, cur.Port)
-			}
-			srvToClose = cur.server
-			cur.server = nil
-		}
+	if err := m.startCallbackServerLocked(s, port, expectedState, ln); err != nil {
 		m.mu.Unlock()
-		if failedFwd != nil {
-			failedFwd.Close()
-		}
-		if localComplete != nil {
-			go m.completeLocalOAuthSession(*localComplete)
-		}
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		if code != "" {
-			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#4ade80">✓ 授权成功（已自动回传）</h2><p>本机引擎已自动捕获授权码，正在本机提取 RT/AT 并加密存入本地账号库，你可以关闭此标签页。</p></body></html>`))
-		} else {
-			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:48px;background:#0b1220;color:#edf2fc"><h2 style="color:#f87171">✗ 授权未完成</h2><p>未收到授权码，窗口与临时缓存将自动关闭清理，请返回控制台重试。</p></body></html>`))
-		}
-		if srvToClose != nil {
-			go func() {
-				time.Sleep(400 * time.Millisecond)
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = srvToClose.Shutdown(ctx)
-				cancel()
-			}()
-		}
-		if cleanupFailedProfile != "" || failedJob != 0 {
-			go func(pdir string, hj syscall.Handle) {
-				time.Sleep(1500 * time.Millisecond)
-				terminateBrowserJob(hj)
-				_ = removeProfileDir(pdir)
-			}(cleanupFailedProfile, failedJob)
-		}
-	})
-
-	if ln == nil {
-		var lerr error
-		ln, lerr = listenLoopbackExclusive(port)
-		if lerr != nil {
-			m.mu.Unlock()
-			return nil, fmt.Errorf("监听本地回调端口 %d 失败: %v", port, lerr)
-		}
+		return nil, err
 	}
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		MaxHeaderBytes:    16 << 10,
-	}
-	s.server = srv
-	go func() { _ = srv.Serve(ln) }()
 
 	px := cleanProxyOverride
 	if upstreamProxy != nil {
 		fwd, fErr := startSessionProxyForwarder(upstreamProxy, m.defaultProxy)
 		if fErr != nil {
 			upstreamProxy.Wipe()
-			_ = srv.Close()
-			s.server = nil
+			if s.server != nil {
+				_ = s.server.Close()
+				s.server = nil
+			}
 			m.mu.Unlock()
 			return nil, fErr
 		}
@@ -1463,22 +1500,28 @@ func (m *SessionManager) Finish(sessionID string, keepProfile bool) (bool, strin
 	if isActiveStage(s.Stage) {
 		s.Stage = "done"
 	}
+	keepBrowser := keepProfile || s.KeepBrowserOpen
 	s.Code = ""
 	s.PKCEVerifier = ""
-	if s.Creds != nil {
-		s.Creds.Wipe()
-		s.Creds = nil
-	}
 	s.FinishedAt = &now
 	srv := s.server
 	s.server = nil
 	ln := s.listener
 	s.listener = nil
-	fwd := s.proxyForwarder
-	s.proxyForwarder = nil
-	hJob := s.jobHandle
-	s.jobHandle = 0
-	profileDir := s.ProfileDir
+	var fwd *sessionProxyForwarder
+	var hJob syscall.Handle
+	profileDir := ""
+	if !keepBrowser {
+		if s.Creds != nil {
+			s.Creds.Wipe()
+			s.Creds = nil
+		}
+		fwd = s.proxyForwarder
+		s.proxyForwarder = nil
+		hJob = s.jobHandle
+		s.jobHandle = 0
+		profileDir = s.ProfileDir
+	}
 	delete(m.reservedPort, s.Port)
 	m.mu.Unlock()
 
@@ -1493,11 +1536,248 @@ func (m *SessionManager) Finish(sessionID string, keepProfile bool) (bool, strin
 		_ = srv.Shutdown(ctx)
 		cancel()
 	}
-	terminateBrowserJob(hJob)
-	if !keepProfile {
+	if !keepBrowser {
+		terminateBrowserJob(hJob)
 		_ = removeProfileDir(profileDir)
 	}
 	return true, ""
+}
+
+// concludeLocalError ends the OAuth attempt cleanly as "error" while keeping Chrome,
+// its proxy forwarder, and its isolated ProfileDir alive whenever KeepBrowserOpen is true!
+func (m *SessionManager) concludeLocalError(sessionID, errTxt, resultTxt string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	now := time.Now()
+	s.Stage = "error"
+	s.Error = errTxt
+	s.ResultText = resultTxt
+	s.Code = ""
+	s.PKCEVerifier = ""
+	s.FinishedAt = &now
+	keepBrowser := s.KeepBrowserOpen
+	srv := s.server
+	s.server = nil
+	ln := s.listener
+	s.listener = nil
+	var fwd *sessionProxyForwarder
+	var hJob syscall.Handle
+	profileDir := ""
+	if !keepBrowser {
+		if s.Creds != nil {
+			s.Creds.Wipe()
+			s.Creds = nil
+		}
+		fwd = s.proxyForwarder
+		s.proxyForwarder = nil
+		hJob = s.jobHandle
+		s.jobHandle = 0
+		profileDir = s.ProfileDir
+	}
+	delete(m.reservedPort, s.Port)
+	m.mu.Unlock()
+
+	if fwd != nil {
+		fwd.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	if !keepBrowser {
+		terminateBrowserJob(hJob)
+		_ = removeProfileDir(profileDir)
+	}
+}
+
+// ReopenSession brings the session's kept-open Chrome window to front, relaunches Chrome with
+// the exact same isolated ProfileDir & proxy if it was closed, OR restarts OAuth extraction
+// (mode="reauth") right inside that same logged-in Chrome window!
+func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, string, error) {
+	md := strings.ToLower(strings.TrimSpace(mode))
+	if md != "reauth" {
+		md = "browser"
+	}
+
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("会话不存在或已过期")
+	}
+	if s.ProfileDir == "" {
+		s.ProfileDir = filepath.Join(m.rootDir, s.ID)
+	}
+	_ = os.MkdirAll(s.ProfileDir, 0o700)
+	s.KeepBrowserOpen = true
+	s.AutoOpen = true
+
+	// Restart direct proxy forwarder if it was previously torn down
+	if s.proxyForwarder == nil && strings.TrimSpace(s.DirectProxyRaw) != "" {
+		if spec, pErr := parseDirectProxySpec(s.DirectProxyRaw); pErr == nil {
+			if fwd, fErr := startSessionProxyForwarder(spec, m.defaultProxy); fErr == nil {
+				s.proxyForwarder = fwd
+				s.ActiveProxy = fwd.LocalProxyURL()
+			}
+			spec.Wipe()
+		}
+	}
+	px := s.ActiveProxy
+	if px == "" || (s.proxyForwarder == nil && strings.HasPrefix(px, "http://127.0.0.1:")) {
+		// Avoid pointing Chrome at a dead previous forwarder port; fall back to default proxy/direct
+		if s.proxyForwarder == nil && s.DirectProxyRaw == "" {
+			px = m.defaultProxy
+			s.ActiveProxy = px
+		}
+	}
+	profileDir := s.ProfileDir
+	slot := s.Slot
+	hJob := s.jobHandle
+
+	if md == "browser" {
+		openURL := CloudShellVerifyURL
+		if s.Stage == "waiting" && s.AuthURL != "" {
+			openURL = s.AuthURL
+		}
+		m.mu.Unlock()
+
+		// If Chrome window is already open & visible, simply bring it to front without opening duplicate windows!
+		if hJob != 0 {
+			if hwnd, _ := findJobBrowserWindow(hJob); hwnd != 0 {
+				bringWindowFront(hwnd)
+				m.mu.Lock()
+				cur := m.sessions[sessionID]
+				v := m.toViewLocked(cur)
+				m.mu.Unlock()
+				return &v, "已将原谷歌浏览器窗口置顶显示（登录态已保留）", nil
+			}
+		}
+
+		res, nextJob := openURLInBrowserJob(openURL, px, profileDir, slot, hJob)
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		if !exists {
+			m.mu.Unlock()
+			return nil, "", fmt.Errorf("会话不存在")
+		}
+		cur.Browser = res
+		cur.jobHandle = nextJob
+		v := m.toViewLocked(cur)
+		m.mu.Unlock()
+		if !res.Launched {
+			return &v, "", fmt.Errorf("重新打开浏览器失败: %s", res.Error)
+		}
+		return &v, "已使用原账号登录缓存与代理重新打开谷歌浏览器", nil
+	}
+
+	// mode == "reauth": start a fresh OAuth callback listener + PKCE challenge and reopen Chrome!
+	if isActiveStage(s.Stage) {
+		openURL := s.AuthURL
+		if openURL == "" {
+			openURL = CloudShellVerifyURL
+		}
+		m.mu.Unlock()
+		res, nextJob := openURLInBrowserJob(openURL, px, profileDir, slot, hJob)
+		m.mu.Lock()
+		cur := m.sessions[sessionID]
+		cur.Browser = res
+		cur.jobHandle = nextJob
+		v := m.toViewLocked(cur)
+		m.mu.Unlock()
+		return &v, "已在原浏览器重新打开当前步骤页面", nil
+	}
+
+	if m.maxConcurrent > 0 && m.activeCountLocked() >= m.maxConcurrent {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("当前并发窗口上限为 %d 个，请先释放空闲窗口或切换无限并发", m.maxConcurrent)
+	}
+	if cid, csec := getActiveOAuthClient(); cid == "" || csec == "" {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("请先在页面上方「⚙ OAuth 客户端配置」或环境变量 AG_OAUTH_CLIENT_ID / AG_OAUTH_CLIENT_SECRET 中填写 Google OAuth Client ID 与 Secret")
+	}
+	port, ln, err := m.pickFreePortLocked(sessionID)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, "", err
+	}
+	verifier, challenge, state := generatePKCELocal()
+	authURL := buildAntigravityAuthURL(port, state, challenge)
+
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.Port = port
+	s.AuthURL = authURL
+	s.ExpectedState = state
+	s.PKCEVerifier = verifier
+	s.Code = ""
+	s.Error = ""
+	s.ResultText = ""
+	s.FinishedAt = nil
+	s.PausedForCaptcha = false
+	s.PauseReason = ""
+	s.DeadlineAt = time.Now().Add(m.timeout)
+	if s.FlowMode == "" {
+		s.FlowMode = "guided"
+	}
+	if s.VerifyMode == "" {
+		s.VerifyMode = "fast"
+	}
+
+	openURL := CloudShellVerifyURL
+	if s.LoginDetected {
+		// Account already logged in previously (e.g. failed 0/2 model check) -> jump straight to fresh OAuth consent!
+		s.Stage = "waiting"
+		s.StepHint = "已重新开启授权回调并在原谷歌浏览器打开授权页，请选择账号点击「继续/允许」重新提取 RT/AT"
+		openURL = authURL
+	} else {
+		s.Stage = "login_google"
+		s.StepHint = "已重新打开谷歌浏览器并重启登录授权流程（保留原登录缓存与代理）"
+	}
+
+	if err := m.startCallbackServerLocked(s, port, state, ln); err != nil {
+		delete(m.reservedPort, port)
+		s.Stage = "error"
+		s.Error = err.Error()
+		m.mu.Unlock()
+		return nil, "", err
+	}
+	s.timer = time.AfterFunc(m.timeout, func() {
+		m.reclaimTimeout(sessionID)
+	})
+	m.mu.Unlock()
+
+	res, nextJob := openURLInBrowserJob(openURL, px, profileDir, slot, hJob)
+	m.mu.Lock()
+	cur, exists := m.sessions[sessionID]
+	if !exists {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("会话不存在")
+	}
+	cur.Browser = res
+	cur.jobHandle = nextJob
+	startFlow := res.Launched && nextJob != 0
+	v := m.toViewLocked(cur)
+	m.mu.Unlock()
+	if !res.Launched {
+		return &v, "", fmt.Errorf("重新打开浏览器失败: %s", res.Error)
+	}
+	if startFlow {
+		go m.runSmartFlow(sessionID)
+	}
+	return &v, "已重新开启授权监听并在原谷歌浏览器打开页面（保留原登录态与代理）", nil
 }
 
 func (m *SessionManager) Cancel(sessionID string) bool {
@@ -1550,15 +1830,15 @@ func (m *SessionManager) Cancel(sessionID string) bool {
 
 func (m *SessionManager) ShutdownAll() {
 	m.mu.Lock()
-	var activeIDs []string
+	var ids []string
 	for id, s := range m.sessions {
-		if isActiveStage(s.Stage) {
-			activeIDs = append(activeIDs, id)
+		if isActiveStage(s.Stage) || s.jobHandle != 0 || s.proxyForwarder != nil {
+			ids = append(ids, id)
 		}
 	}
 	m.mu.Unlock()
 	var wg sync.WaitGroup
-	for _, id := range activeIDs {
+	for _, id := range ids {
 		wg.Add(1)
 		go func(sid string) {
 			defer wg.Done()
@@ -1651,6 +1931,7 @@ type LocalStartSessionReq struct {
 	TierTag         string `json:"tier_tag"`
 	AutoOpen        *bool  `json:"auto_open"`
 	AutoPilot       *bool  `json:"auto_pilot"`
+	KeepBrowserOpen *bool  `json:"keep_browser_open"`
 	FlowMode        string `json:"flow_mode"`
 	VerifyMode      string `json:"verify_mode"`
 	UseProxy        *bool  `json:"use_proxy"`
@@ -1764,10 +2045,16 @@ func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionVi
 	verifier, challenge, state := generatePKCELocal()
 	authURL := buildAntigravityAuthURL(prep.Port, state, challenge)
 
+	keepBrowserOpen := true
+	if req.KeepBrowserOpen != nil {
+		keepBrowserOpen = *req.KeepBrowserOpen
+	}
 	m.mu.Lock()
 	if s, ok := m.sessions[prep.ID]; ok {
 		s.PKCEVerifier = verifier
 		s.VerifyMode = verifyMode
+		s.KeepBrowserOpen = keepBrowserOpen
+		s.DirectProxyRaw = directRaw
 	}
 	m.mu.Unlock()
 
@@ -1790,16 +2077,7 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		}
 	}
 	if !res.OK {
-		m.mu.Lock()
-		if cur, ok := m.sessions[p.SessionID]; ok {
-			now := time.Now()
-			cur.Stage = "error"
-			cur.Error = res.Error
-			cur.ResultText = "✗ " + res.Error
-			cur.FinishedAt = &now
-		}
-		m.mu.Unlock()
-		m.Destroy(p.SessionID)
+		m.concludeLocalError(p.SessionID, res.Error, "✗ "+res.Error)
 		return
 	}
 
@@ -1825,16 +2103,8 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		ProxyRegion:    p.ProxyRegion,
 	})
 	if err != nil {
-		m.mu.Lock()
-		if cur, ok := m.sessions[p.SessionID]; ok {
-			now := time.Now()
-			cur.Stage = "error"
-			cur.Error = "本地加密库写入失败: " + err.Error()
-			cur.ResultText = "✗ " + cur.Error
-			cur.FinishedAt = &now
-		}
-		m.mu.Unlock()
-		m.Destroy(p.SessionID)
+		msg := "本地加密库写入失败: " + err.Error()
+		m.concludeLocalError(p.SessionID, msg, "✗ "+msg)
 		return
 	}
 
@@ -1877,16 +2147,7 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 			"status":     "error",
 			"last_error": errTxt,
 		})
-		m.mu.Lock()
-		if cur, ok := m.sessions[p.SessionID]; ok {
-			now := time.Now()
-			cur.Stage = "error"
-			cur.Error = errTxt
-			cur.ResultText = fmt.Sprintf("✗ %s · %s", acct.Email, errTxt)
-			cur.FinishedAt = &now
-		}
-		m.mu.Unlock()
-		m.Destroy(p.SessionID)
+		m.concludeLocalError(p.SessionID, errTxt, fmt.Sprintf("✗ %s · %s", acct.Email, errTxt))
 		return
 	}
 
@@ -1909,16 +2170,7 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 			"status":     "error",
 			"last_error": detail,
 		})
-		m.mu.Lock()
-		if cur, ok := m.sessions[p.SessionID]; ok {
-			now := time.Now()
-			cur.Stage = "error"
-			cur.Error = detail
-			cur.ResultText = fmt.Sprintf("✗ %s · 0/%d 模型可用（已保存诊断记录）", acct.Email, vRes.Tested)
-			cur.FinishedAt = &now
-		}
-		m.mu.Unlock()
-		m.Destroy(p.SessionID)
+		m.concludeLocalError(p.SessionID, detail, fmt.Sprintf("✗ %s · 0/%d 模型可用（已保存诊断记录 · 浏览器已保留）", acct.Email, vRes.Tested))
 		return
 	}
 

@@ -806,3 +806,75 @@ func TestUnlimitedConcurrencyAndCustomPool(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: custom proxy password found in plaintext on disk!")
 	}
 }
+
+func TestKeepBrowserOpenAndSessionLifecycle(t *testing.T) {
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "keep_open.dpapi"))
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+	mgr := newSessionManager(30*time.Second, "", true, v, 0)
+	defer mgr.ShutdownAll()
+
+	// 1) Default session MUST keep browser profile & credentials on model check error (0/2), Finish, and timeout!
+	sv1, _, err := mgr.Prepare(false, "keep-err", "ultra5x", &SessionCredentials{Email: "keep@gmail.com", Password: "pw1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sv1.KeepBrowserOpen || !sv1.CanReopen {
+		t.Fatalf("expected KeepBrowserOpen=true and CanReopen=true by default, got %+v", sv1)
+	}
+	mgr.mu.Lock()
+	pdir1 := mgr.sessions[sv1.ID].ProfileDir
+	mgr.mu.Unlock()
+	marker1 := filepath.Join(pdir1, "cookies_marker.txt")
+	_ = os.WriteFile(marker1, []byte("logged_in"), 0o600)
+
+	// Simulate 0/2 model check failure -> concludeLocalError MUST preserve profile & creds!
+	mgr.concludeLocalError(sv1.ID, "模型探活 0/2 可用", "✗ 0/2")
+	if _, err := os.Stat(marker1); err != nil {
+		t.Fatalf("KeepBrowserOpen=true MUST preserve profile dir on error! err=%v", err)
+	}
+	mgr.mu.Lock()
+	s1 := mgr.sessions[sv1.ID]
+	if s1.Stage != "error" || s1.Creds == nil || s1.Creds.Email != "keep@gmail.com" {
+		mgr.mu.Unlock()
+		t.Fatalf("expected error stage with preserved creds, got stage=%s creds=%+v", s1.Stage, s1.Creds)
+	}
+	mgr.mu.Unlock()
+
+	// Explicit Cancel (user clicks 关闭浏览器) MUST clean profile & wipe creds!
+	mgr.Cancel(sv1.ID)
+	if _, err := os.Stat(pdir1); !os.IsNotExist(err) {
+		t.Fatalf("explicit Cancel MUST remove profile dir")
+	}
+
+	// 2) Timeout with KeepBrowserOpen=true MUST also preserve profile!
+	sv2, _, err := mgr.Prepare(false, "keep-to", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	pdir2 := mgr.sessions[sv2.ID].ProfileDir
+	mgr.mu.Unlock()
+	marker2 := filepath.Join(pdir2, "cookies_marker.txt")
+	_ = os.WriteFile(marker2, []byte("logged_in"), 0o600)
+
+	mgr.reclaimTimeout(sv2.ID)
+	if _, err := os.Stat(marker2); err != nil {
+		t.Fatalf("KeepBrowserOpen=true MUST preserve profile dir on timeout! err=%v", err)
+	}
+
+	// 3) Opt-out KeepBrowserOpen=false MUST clean up profile on error!
+	sv3, _, err := mgr.Prepare(false, "auto-close", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.sessions[sv3.ID].KeepBrowserOpen = false
+	pdir3 := mgr.sessions[sv3.ID].ProfileDir
+	mgr.mu.Unlock()
+	mgr.concludeLocalError(sv3.ID, "err", "err")
+	if _, err := os.Stat(pdir3); !os.IsNotExist(err) {
+		t.Fatalf("KeepBrowserOpen=false MUST remove profile dir on error")
+	}
+}
