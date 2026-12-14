@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-var HelperVersion = "1.3.0"
+var HelperVersion = "1.3.1"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -1445,6 +1445,91 @@ func main() {
 			})
 			return
 
+		case "/api/local/proxy/extract":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				Count       int    `json:"count"`
+				RecordUsage *bool  `json:"record_usage"`
+				Recipient   string `json:"recipient"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			cnt := body.Count
+			if cnt <= 0 {
+				cnt = 1
+			}
+			if cnt > 20 {
+				cnt = 20
+			}
+			recordUsage := true
+			if body.RecordUsage != nil {
+				recordUsage = *body.RecordUsage
+			}
+			recip := strings.TrimSpace(body.Recipient)
+			if len(recip) > 64 {
+				recip = recip[:64]
+			}
+			label := "外发提取"
+			if recip != "" {
+				label = "外发给:" + recip
+			}
+			items := make([]ExportedProxyItem, 0, cnt)
+			var errs []string
+			for i := 0; i < cnt; i++ {
+				alloc := allocateSessionProxyLocal(vault, "share_"+randomHexID("", 5), label, *proxy, recordUsage)
+				if !alloc.Enabled {
+					writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先配置并启用自定义代理 IP 池或 Webshare 美国代理池"})
+					return
+				}
+				if !alloc.OK || alloc.Proxy == nil {
+					errs = append(errs, alloc.Error)
+					if len(items) == 0 && i == 0 {
+						writeJSON(w, r, http.StatusBadGateway, map[string]any{"ok": false, "error": alloc.Error})
+						return
+					}
+					break
+				}
+				items = append(items, buildExportedProxyItem(alloc.Proxy, alloc.LatencyMs))
+				alloc.Proxy.Wipe()
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":             true,
+				"requested":      cnt,
+				"extracted":      len(items),
+				"recorded_dedup": recordUsage,
+				"items":          items,
+				"errors":         errs,
+			})
+			return
+
+		case "/api/local/proxy/resolve-record":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				ExitIP    string `json:"exit_ip"`
+				ProxySlot string `json:"proxy_slot"`
+				AccountID string `json:"account_id"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			item, rErr := resolveExportedProxyFromRecord(vault, body.ExitIP, body.ProxySlot, body.AccountID, *proxy)
+			if rErr != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": rErr.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":   true,
+				"item": item,
+			})
+			return
+
 		case "/api/local/proxy/reset-used":
 			if r.Method != http.MethodPost {
 				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
@@ -1746,6 +1831,8 @@ func main() {
 					if bs != "" {
 						_, _ = mgr.Destroy(bs)
 					}
+					_, _ = mgr.Destroy("acct_" + id)
+					_, _ = mgr.Destroy("unlock_" + id)
 					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "deleted": true})
 					return
 				}
@@ -1883,6 +1970,27 @@ func main() {
 						hist = []LocalModelVerification{}
 					}
 					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "history": hist})
+					return
+
+				case "open-browser":
+					var body struct {
+						Target string `json:"target"`
+					}
+					if !readJSON(w, r, &body) {
+						return
+					}
+					sessView, reopenedExisting, hasSaved, msg, oErr := mgr.OpenAccountBrowser(id, body.Target)
+					if oErr != nil {
+						writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": oErr.Error()})
+						return
+					}
+					writeJSON(w, r, http.StatusOK, map[string]any{
+						"ok":                true,
+						"reopened_existing": reopenedExisting,
+						"has_saved_session": hasSaved,
+						"message":           msg,
+						"session":           sessView,
+					})
 					return
 
 				case "unlock-validation":

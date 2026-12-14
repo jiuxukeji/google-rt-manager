@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.0 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.1 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.3.0 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.3.1 · ∞ 无限制</span>
           <button class="soft sm" id="btnCheckUpdate" onclick="openUpdateModal()" title="检查在线新版并一键原地更新（100% 保留本地账号、锁定母号与配置）">⬆ 检查更新</button>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
@@ -596,6 +596,7 @@
               <button class="primary sm" id="bHealthAll" onclick="healthCheckAllAccounts()">🩺 批量检测存活/5H额度/倒计时</button>
               <button class="soft sm" id="bRefAll" onclick="refreshAllAccounts()">快速验活</button>
               <button class="gold sm" onclick="exportLocalAsBykeyJSON()">导出 agy.bykey.ai 批量 JSON</button>
+              <button class="soft sm" onclick="openShareIPTab()" title="从美国住宅池/自定义池直接提取可用代理 IP 格式发给别人使用">📤 提取可用 IP</button>
               <button class="danger sm" onclick="cleanupRevoked()">清理失效</button>
               <button class="primary sm" onclick="openBackupModal()" title="导出完整迁移包，或增量合并导入/原地更新账号（绝不清空原有数据）">📦 备份 / 增量合并</button>
               <button class="sm" onclick="exportCsv()">导出 CSV</button>
@@ -627,6 +628,56 @@
               <div class="kpi-lbl">本机透明认证转发</div>
               <div class="kpi-val" id="kProxyMode" style="font-size:15px">HTTP + SOCKS5</div>
               <div class="kpi-sub" id="kProxyChain">自动适配国内代理链 / 海外直连</div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:12px;border-color:rgba(245,158,11,.35)">
+            <div class="card-hd">
+              <h2>📤 一键提取可用代理 IP 格式（直接发给别人 / 填指纹浏览器 / 填台子）
+                <span class="subtag">实时探活并去重 · 一次提取自动生成 5 种主流格式 · 切换格式不重复扣减</span>
+              </h2>
+              <div class="actions">
+                <button class="gold sm" id="btnExtractShareIPs" onclick="extractShareableIPs()">⚡ 立即提取可用 IP</button>
+              </div>
+            </div>
+            <div class="fgrid3" style="margin-bottom:8px;align-items:end">
+              <div class="field" style="margin-bottom:0">
+                <label for="extIpCount">提取数量（1 ~ 20 条）</label>
+                <div class="actions">
+                  <input id="extIpCount" type="number" min="1" max="20" value="1" style="width:82px">
+                  <button class="sm" onclick="$('#extIpCount').value='1'">1条</button>
+                  <button class="sm" onclick="$('#extIpCount').value='3'">3条</button>
+                  <button class="sm" onclick="$('#extIpCount').value='5'">5条</button>
+                  <button class="sm" onclick="$('#extIpCount').value='10'">10条</button>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="extIpRecipient">外发备注（可选，记录在去重台账方便核对）</label>
+                <input id="extIpRecipient" autocomplete="off" placeholder="例如：给客户小王 / 比特浏览器 / 台子代跑">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label>去重防撞策略</label>
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#34d399;font-weight:500;padding:6px 0">
+                  <input type="checkbox" id="extIpRecordDedup" checked style="width:auto;margin:0"> 写入全局去重台账（自己后续账号不再撞此 IP）
+                </label>
+              </div>
+            </div>
+            <div id="extIpResultWrap" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                <div class="chips" id="extIpFmtChips">
+                  <span class="chip active" data-fmt="colon" onclick="setShareIPFormat('colon')">host:port:user:pass（指纹浏览器通用）</span>
+                  <span class="chip" data-fmt="http" onclick="setShareIPFormat('http')">http://user:pass@host:port</span>
+                  <span class="chip" data-fmt="socks5" onclick="setShareIPFormat('socks5')">socks5://user:pass@host:port</span>
+                  <span class="chip" data-fmt="userhost" onclick="setShareIPFormat('userhost')">user:pass@host:port</span>
+                  <span class="chip" data-fmt="meta" onclick="setShareIPFormat('meta')">带地区/出口IP注释</span>
+                </div>
+                <div class="actions">
+                  <button class="gold sm" onclick="copyAllExtractedIPs()">📋 一键复制全部发给别人</button>
+                  <button class="sm" onclick="clearExtractedIPs()">清空结果</button>
+                </div>
+              </div>
+              <textarea id="extIpOutputText" class="cred-textarea mono" rows="4" readonly spellcheck="false"></textarea>
+              <div id="extIpDetailList" style="margin-top:8px"></div>
             </div>
           </div>
 
@@ -696,7 +747,7 @@
             </div>
             <div class="tbl-wrap">
               <table>
-                <thead><tr><th>美国出口 IP</th><th>地区 / ISP</th><th>Webshare 槽位</th><th>绑定 Google 账号</th><th>状态</th><th>分配时间</th></tr></thead>
+                <thead><tr><th>美国出口 IP</th><th>地区 / ISP</th><th>Webshare 槽位</th><th>绑定 Google 账号</th><th>状态</th><th>分配时间</th><th style="text-align:right">外发格式</th></tr></thead>
                 <tbody id="proxyIpTb"></tbody>
               </table>
             </div>
@@ -747,7 +798,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.3.0 MIT Open Source</span>
+      <span class="sb-item mono">v1.3.1 MIT Open Source</span>
     </div>
   </footer>
 </div>

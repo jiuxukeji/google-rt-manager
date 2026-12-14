@@ -153,6 +153,7 @@ func isGoogleLoginCompletedTitle(rawTitle string) bool {
 }
 
 var validSessionIDRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
+var validProfileDirNameRe = regexp.MustCompile(`^(?:[a-f0-9]{12,64}|(?:acct|unlock)_goa_[a-f0-9]{8,32})$`)
 
 type Session struct {
 	ID               string              `json:"session_id"`
@@ -314,14 +315,35 @@ func (m *SessionManager) SetMaxConcurrent(n int) int {
 	return n
 }
 
+func (m *SessionManager) protectedProfileNames() map[string]bool {
+	keep := make(map[string]bool)
+	if m.vault == nil {
+		return keep
+	}
+	for _, a := range m.vault.ListAccounts(false) {
+		if bs := strings.TrimSpace(a.BrowserSession); bs != "" {
+			keep[bs] = true
+		}
+		if a.ID != "" {
+			keep["acct_"+a.ID] = true
+			keep["unlock_"+a.ID] = true
+		}
+	}
+	return keep
+}
+
 func (m *SessionManager) sweepStaleProfiles() {
 	entries, err := os.ReadDir(m.rootDir)
 	if err != nil {
 		return
 	}
+	protected := m.protectedProfileNames()
 	cutoff := time.Now().Add(-10 * time.Minute)
 	for _, e := range entries {
-		if !e.IsDir() || !validSessionIDRe.MatchString(e.Name()) {
+		if !e.IsDir() || !validProfileDirNameRe.MatchString(e.Name()) {
+			continue
+		}
+		if protected[e.Name()] {
 			continue
 		}
 		info, err := e.Info()
@@ -2113,16 +2135,23 @@ func (m *SessionManager) UnlockAccountValidation(accountID string) (alreadyUnloc
 	}
 
 	profileDir := ""
-	if acct.BrowserSession != "" && validSessionIDRe.MatchString(acct.BrowserSession) {
+	if acct.BrowserSession != "" && validProfileDirNameRe.MatchString(acct.BrowserSession) {
 		cand := filepath.Join(m.rootDir, acct.BrowserSession)
+		if info, stErr := os.Stat(cand); stErr == nil && info.IsDir() {
+			profileDir = cand
+		}
+	}
+	if profileDir == "" {
+		cand := filepath.Join(m.rootDir, "acct_"+acct.ID)
 		if info, stErr := os.Stat(cand); stErr == nil && info.IsDir() {
 			profileDir = cand
 		}
 	}
 	sid := randomHexID("", 12)
 	if profileDir == "" {
-		profileDir = filepath.Join(m.rootDir, "unlock_"+acct.ID)
+		profileDir = filepath.Join(m.rootDir, "acct_"+acct.ID)
 		_ = os.MkdirAll(profileDir, 0o700)
+		_ = m.vault.SetAccountBrowserSession(acct.ID, "acct_"+acct.ID)
 	}
 
 	var fwd *sessionProxyForwarder
@@ -2325,7 +2354,218 @@ func (m *SessionManager) watchValidationUnlock(sessionID, accountID, proxyURL st
 	}
 }
 
+func hasChromeProfileCookies(profileDir string) bool {
+	if strings.TrimSpace(profileDir) == "" {
+		return false
+	}
+	for _, rel := range []string{
+		filepath.Join("Default", "Network", "Cookies"),
+		filepath.Join("Default", "Cookies"),
+	} {
+		if fi, err := os.Stat(filepath.Join(profileDir, rel)); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAccountBrowserTargetURL(email, target string, hasCookies bool) string {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "gmail", "mail":
+		return "https://mail.google.com/"
+	case "family", "families":
+		return "https://families.google.com/families"
+	case "login":
+		if strings.TrimSpace(email) != "" {
+			return "https://accounts.google.com/ServiceLogin?Email=" + url.QueryEscape(strings.TrimSpace(email)) + "&continue=" + url.QueryEscape(GoogleAccountHomeURL)
+		}
+		return GoogleLoginURL
+	default:
+		if hasCookies {
+			return GoogleAccountHomeURL
+		}
+		if strings.TrimSpace(email) != "" {
+			return "https://accounts.google.com/ServiceLogin?Email=" + url.QueryEscape(strings.TrimSpace(email)) + "&continue=" + url.QueryEscape(GoogleAccountHomeURL)
+		}
+		return GoogleAccountHomeURL
+	}
+}
+
+// OpenAccountBrowser opens (or brings to front) a dedicated persistent isolated Google Chrome
+// window for ANY account stored in the Local Account Library, preserving its Google cookies
+// across app restarts & updates and routing via the configured proxy pool.
+func (m *SessionManager) OpenAccountBrowser(accountID, target string) (view *SessionView, reopenedExisting bool, hasSavedSession bool, msg string, err error) {
+	if m.vault == nil {
+		return nil, false, false, "", fmt.Errorf("本地加密库未初始化")
+	}
+	acct, exists := m.vault.GetAccount(strings.TrimSpace(accountID))
+	if !exists || acct.Deleted {
+		return nil, false, false, "", fmt.Errorf("账号不存在或已移除")
+	}
+	normTarget := strings.ToLower(strings.TrimSpace(target))
+	if normTarget == "" {
+		normTarget = "account"
+	}
+
+	m.mu.Lock()
+	var existingID string
+	var existingJob syscall.Handle
+	var existingProfile string
+	var existingPx string
+	var existingSlot int
+	for id, s := range m.sessions {
+		if s.SavedAccountID == acct.ID || (acct.BrowserSession != "" && id == acct.BrowserSession) {
+			if existingID == "" || s.jobHandle != 0 {
+				existingID = id
+				existingJob = s.jobHandle
+				existingProfile = s.ProfileDir
+				existingPx = s.ActiveProxy
+				existingSlot = s.Slot
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	if existingID != "" && existingJob != 0 {
+		if hwnd, _ := findJobBrowserWindow(existingJob); hwnd != 0 {
+			if normTarget == "account" {
+				bringWindowFront(hwnd)
+				m.mu.Lock()
+				var outView SessionView
+				if cur, ok := m.sessions[existingID]; ok {
+					outView = m.toViewLocked(cur)
+				}
+				m.mu.Unlock()
+				return &outView, true, true, fmt.Sprintf("✓ 已将 %s 已打开的隔离谷歌窗口置顶显示", acct.Email), nil
+			}
+			openURL := resolveAccountBrowserTargetURL(acct.Email, normTarget, hasChromeProfileCookies(existingProfile))
+			res, nextJob := openURLInBrowserJob(openURL, existingPx, existingProfile, existingSlot, existingJob)
+			m.mu.Lock()
+			var outView SessionView
+			if cur, ok := m.sessions[existingID]; ok {
+				cur.Browser = res
+				cur.jobHandle = nextJob
+				outView = m.toViewLocked(cur)
+			}
+			m.mu.Unlock()
+			if !res.Launched {
+				return &outView, false, true, "", fmt.Errorf("在已打开的隔离谷歌窗口中跳转失败: %s", res.Error)
+			}
+			return &outView, true, true, fmt.Sprintf("✓ 已在 %s 原隔离谷歌窗口中打开目标页面", acct.Email), nil
+		}
+	}
+
+	profileName := ""
+	profileDir := ""
+	if bs := strings.TrimSpace(acct.BrowserSession); bs != "" && validProfileDirNameRe.MatchString(bs) {
+		cand := filepath.Join(m.rootDir, bs)
+		if fi, stErr := os.Stat(cand); stErr == nil && fi.IsDir() {
+			profileName = bs
+			profileDir = cand
+		}
+	}
+	if profileDir == "" {
+		candName := "acct_" + acct.ID
+		cand := filepath.Join(m.rootDir, candName)
+		if fi, stErr := os.Stat(cand); stErr == nil && fi.IsDir() {
+			profileName = candName
+			profileDir = cand
+		}
+	}
+	if profileDir == "" {
+		profileName = "acct_" + acct.ID
+		profileDir = filepath.Join(m.rootDir, profileName)
+		if mkErr := os.MkdirAll(profileDir, 0o700); mkErr != nil {
+			return nil, false, false, "", fmt.Errorf("创建账号独立浏览器目录失败: %v", mkErr)
+		}
+	}
+	if acct.BrowserSession != profileName {
+		_ = m.vault.SetAccountBrowserSession(acct.ID, profileName)
+	}
+
+	hasCookies := hasChromeProfileCookies(profileDir)
+	openURL := resolveAccountBrowserTargetURL(acct.Email, normTarget, hasCookies)
+
+	sid := randomHexID("", 12)
+	launchPx := m.defaultProxy
+	var fwd *sessionProxyForwarder
+	proxyIP, proxyCountry, proxyRegion, proxySlot := acct.ProxyIP, acct.ProxyCountry, acct.ProxyRegion, ""
+	alloc := allocateSessionProxyLocal(m.vault, sid, acct.Email, m.defaultProxy, false)
+	if alloc.Enabled && alloc.OK && alloc.Proxy != nil {
+		if f, fe := startSessionProxyForwarder(alloc.Proxy, m.defaultProxy); fe == nil {
+			fwd = f
+			launchPx = f.LocalProxyURL()
+			proxyIP = alloc.Proxy.ExitIP
+			proxyCountry = alloc.Proxy.CountryCode
+			proxyRegion = alloc.Proxy.Region
+			proxySlot = alloc.Proxy.Slot
+		}
+		alloc.Proxy.Wipe()
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	slot := m.nextSlot
+	m.nextSlot++
+	s := &Session{
+		ID:                 sid,
+		Slot:               slot,
+		Stage:              "done",
+		FlowMode:           "guided",
+		AutoOpen:           true,
+		KeepBrowserOpen:    true,
+		AutoOpenValidation: true,
+		Note:               "账号库直开 · " + acct.Email,
+		TierTag:            acct.TierTag,
+		AccountRole:        acct.AccountRole,
+		SavedAccountID:     acct.ID,
+		SavedEmail:         acct.Email,
+		LoginDetected:      hasCookies,
+		ResultText:         fmt.Sprintf("🌐 %s · 独立隔离谷歌窗口已打开", acct.Email),
+		StepHint:           "🌐 该窗口使用账号专属独立缓存，登录态将永久保留（除非手动移除该账号）",
+		ProxyIP:            proxyIP,
+		ProxyCountry:       proxyCountry,
+		ProxyRegion:        proxyRegion,
+		ProxySlot:          proxySlot,
+		ActiveProxy:        launchPx,
+		ProfileDir:         profileDir,
+		proxyForwarder:     fwd,
+		CreatedAt:          now,
+		DeadlineAt:         now.Add(5 * time.Minute),
+		FinishedAt:         &now,
+	}
+	m.sessions[sid] = s
+	m.mu.Unlock()
+
+	res, hJob := launchIsolatedBrowser(openURL, launchPx, profileDir, slot)
+	m.mu.Lock()
+	cur := m.sessions[sid]
+	cur.Browser = res
+	cur.jobHandle = hJob
+	v := m.toViewLocked(cur)
+	m.mu.Unlock()
+
+	if !res.Launched {
+		if fwd != nil {
+			fwd.Close()
+		}
+		m.mu.Lock()
+		delete(m.sessions, sid)
+		m.mu.Unlock()
+		return &v, false, hasCookies, "", fmt.Errorf("打开隔离谷歌浏览器失败: %s", res.Error)
+	}
+
+	if hasCookies {
+		return &v, false, true, fmt.Sprintf("✓ 已打开 %s 的专属隔离谷歌窗口（已沿用保留的独立登录态）", acct.Email), nil
+	}
+	return &v, false, false, fmt.Sprintf("✓ 已打开 %s 的专属隔离谷歌窗口（已预填邮箱；首次登录一次后，后续重启软件也会永久记住登录态）", acct.Email), nil
+}
+
 func (m *SessionManager) Cancel(sessionID string) bool {
+	return m.closeSession(sessionID, false)
+}
+
+func (m *SessionManager) closeSession(sessionID string, forcePreserveSavedProfile bool) bool {
 	m.mu.Lock()
 	s, ok := m.sessions[sessionID]
 	if !ok {
@@ -2337,7 +2577,9 @@ func (m *SessionManager) Cancel(sessionID string) bool {
 		s.timer = nil
 	}
 	now := time.Now()
-	s.Stage = "cancelled"
+	if isActiveStage(s.Stage) {
+		s.Stage = "cancelled"
+	}
 	s.Code = ""
 	s.PKCEVerifier = ""
 	if s.Creds != nil {
@@ -2354,6 +2596,7 @@ func (m *SessionManager) Cancel(sessionID string) bool {
 	hJob := s.jobHandle
 	s.jobHandle = 0
 	profileDir := s.ProfileDir
+	savedAcctID := s.SavedAccountID
 	delete(m.reservedPort, s.Port)
 	m.mu.Unlock()
 
@@ -2369,7 +2612,16 @@ func (m *SessionManager) Cancel(sessionID string) bool {
 		cancel()
 	}
 	terminateBrowserJob(hJob)
-	_ = removeProfileDir(profileDir)
+
+	preserve := forcePreserveSavedProfile || savedAcctID != ""
+	if !preserve && profileDir != "" {
+		if protected := m.protectedProfileNames(); protected[filepath.Base(profileDir)] {
+			preserve = true
+		}
+	}
+	if !preserve {
+		_ = removeProfileDir(profileDir)
+	}
 	return true
 }
 
@@ -2387,14 +2639,14 @@ func (m *SessionManager) ShutdownAll() {
 		wg.Add(1)
 		go func(sid string) {
 			defer wg.Done()
-			m.Cancel(sid)
+			m.closeSession(sid, false)
 		}(id)
 	}
 	wg.Wait()
 }
 
 func (m *SessionManager) Destroy(sessionID string) (bool, string) {
-	if !validSessionIDRe.MatchString(sessionID) {
+	if !validProfileDirNameRe.MatchString(sessionID) {
 		return false, "非法 session_id，拒绝销毁"
 	}
 	targetDir := filepath.Join(m.rootDir, sessionID)

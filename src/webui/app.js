@@ -896,8 +896,13 @@ function renderAccounts(){
       tr.appendChild(tdGrp);
 
       const tdIp=el('td','mono');
-      if(a.proxy_ip){const b=el('span','ip-badge','🌐 '+a.proxy_ip);if(a.proxy_region)b.title=a.proxy_region;tdIp.appendChild(b);}
-      else tdIp.textContent='-';
+      if(a.proxy_ip){
+        const b=el('span','ip-badge','🌐 '+a.proxy_ip);
+        b.style.cursor='pointer';
+        b.title=(a.proxy_region?(a.proxy_region+' · '):'')+'点击提取该 IP 完整代理格式（可复制给别人用）';
+        b.onclick=()=>inspectAccountProxyFormat(a);
+        tdIp.appendChild(b);
+      }else tdIp.textContent='-';
       tr.appendChild(tdIp);
 
       tr.appendChild(el('td','mono',a.rt_preview));
@@ -913,7 +918,8 @@ function renderAccounts(){
 
       const tdOp=el('td');tdOp.style.textAlign='right';
       const ops=el('div','actions');ops.style.justifyContent='flex-end';
-      const mk=(l,fn,cls)=>{const b=el('button','sm'+(cls?' '+cls:''),l);b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){toast(e.message,'err');}b.disabled=false;};return b;};
+      const mk=(l,fn,cls,ttl)=>{const b=el('button','sm'+(cls?' '+cls:''),l);if(ttl)b.title=ttl;b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){toast(e.message,'err');}b.disabled=false;};return b;};
+      ops.appendChild(mk('🌐 打开谷歌',()=>openAccountGoogleWindow(a,'account'),'primary','直接打开该账号专属隔离谷歌窗口（独立代理与缓存；登录一次后永久记住登录态）'));
       if(isParent){
         ops.appendChild(mk('🔒 转子号',()=>changeAccountRole(a,'child'),'soft'));
       }else{
@@ -922,7 +928,7 @@ function renderAccounts(){
           ops.appendChild(mk('🧩 设子号',()=>changeAccountRole(a,'child'),'soft'));
         }
       }
-      ops.appendChild(mk('体检',()=>healthCheckOne(a),'primary'));
+      ops.appendChild(mk('体检',()=>healthCheckOne(a),'soft'));
       ops.appendChild(mk('RT/AT',()=>revealToken(a),'gold'));
       ops.appendChild(mk('验29模型',()=>verifyModels(a),'soft'));
       ops.appendChild(mk(isParent?'🔒 移除母号':'移除',()=>deleteAccount(a),'danger'));
@@ -945,6 +951,145 @@ function renderAccounts(){
       dh.appendChild(row);
     }
     box.appendChild(dh);
+  }
+}
+
+async function openAccountGoogleWindow(a,target){
+  const d=await jpost('/api/local/accounts/'+a.id+'/open-browser',{target:target||'account'});
+  if(!d.ok)throw new Error(d.error||'打开隔离谷歌窗口失败');
+  toast(d.message||('已打开 '+a.email+' 的专属隔离谷歌窗口'),'ok');
+  await pollSessions();
+}
+
+function openShareIPTab(){
+  switchTab('proxy');
+  setTimeout(()=>{
+    const elCard=$('#btnExtractShareIPs');
+    if(elCard)elCard.scrollIntoView({behavior:'smooth',block:'center'});
+  },80);
+}
+
+let SHARE_IP_ITEMS=[];
+let SHARE_IP_FMT='colon';
+
+function formatExportedProxyLine(it,fmt){
+  if(!it)return '';
+  switch(fmt){
+    case 'http': return it.format_http||it.format_socks5||it.format_colon||'';
+    case 'socks5': return it.format_socks5||it.format_http||it.format_colon||'';
+    case 'userhost': return it.format_user_host||it.format_colon||'';
+    case 'meta': return it.format_line_meta||it.format_colon||'';
+    default: return it.format_colon||'';
+  }
+}
+
+function setShareIPFormat(fmt){
+  SHARE_IP_FMT=fmt||'colon';
+  document.querySelectorAll('#extIpFmtChips .chip').forEach(c=>c.classList.toggle('active',c.dataset.fmt===SHARE_IP_FMT));
+  renderExtractedIPs();
+}
+
+function clearExtractedIPs(){
+  SHARE_IP_ITEMS=[];
+  if($('#extIpResultWrap'))$('#extIpResultWrap').style.display='none';
+  if($('#extIpOutputText'))$('#extIpOutputText').value='';
+  if($('#extIpDetailList'))$('#extIpDetailList').innerHTML='';
+}
+
+function renderExtractedIPs(){
+  const wrap=$('#extIpResultWrap');
+  const ta=$('#extIpOutputText');
+  const detail=$('#extIpDetailList');
+  if(!wrap||!ta||!detail)return;
+  if(!SHARE_IP_ITEMS.length){wrap.style.display='none';return;}
+  wrap.style.display='block';
+  const lines=SHARE_IP_ITEMS.map(it=>formatExportedProxyLine(it,SHARE_IP_FMT)).filter(Boolean);
+  ta.value=lines.join('\n');
+  ta.rows=Math.min(10,Math.max(2,lines.length+1));
+  detail.innerHTML='';
+  for(const it of SHARE_IP_ITEMS){
+    const row=el('div','actions');
+    row.style.cssText='justify-content:space-between;padding:6px 8px;border:1px solid var(--line);border-radius:7px;margin-top:6px;background:#0c1424;flex-wrap:wrap';
+    const left=el('div','mono');left.style.fontSize='11.5px';
+    const curVal=formatExportedProxyLine(it,SHARE_IP_FMT);
+    left.innerHTML='<span class="ip-badge">'+(it.country_code==='US'?'🇺🇸 ':'🌐 ')+escHtml(it.exit_ip||it.host)+'</span> '+
+      '<span style="color:#e2e8f0">'+escHtml(curVal)+'</span>'+
+      '<div class="hint" style="margin-top:3px">'+escHtml([it.region||it.country_code,it.org,it.slot?('槽位 '+it.slot):'',it.latency_ms?(it.latency_ms+'ms'):''].filter(Boolean).join(' · '))+'</div>';
+    const right=el('div','actions');
+    const cpCur=el('button','sm gold','复制当前格式');
+    cpCur.onclick=()=>copyText(curVal,'已复制代理 IP');
+    const cpAll=el('button','sm soft','全部格式');
+    cpAll.onclick=()=>showProxyFormatModal('代理 IP 全部格式 · '+(it.exit_ip||it.host),it);
+    right.appendChild(cpCur);right.appendChild(cpAll);
+    row.appendChild(left);row.appendChild(right);
+    detail.appendChild(row);
+  }
+}
+
+function copyAllExtractedIPs(){
+  const txt=($('#extIpOutputText')?.value||'').trim();
+  if(!txt){toast('请先提取可用 IP','err');return;}
+  copyText(txt,'已复制 '+SHARE_IP_ITEMS.length+' 条代理 IP（可直接发给别人使用）');
+}
+
+async function extractShareableIPs(){
+  const cnt=Math.min(20,Math.max(1,parseInt($('#extIpCount')?.value||'1',10)||1));
+  const recip=($('#extIpRecipient')?.value||'').trim();
+  const recordDedup=$('#extIpRecordDedup')?$('#extIpRecordDedup').checked:true;
+  const b=$('#btnExtractShareIPs');
+  if(b){b.disabled=true;b.textContent='正在探活并提取 '+cnt+' 条可用 IP…';}
+  try{
+    const d=await jpost('/api/local/proxy/extract',{count:cnt,record_usage:recordDedup,recipient:recip});
+    if(!d.ok)throw new Error(d.error||'提取失败');
+    SHARE_IP_ITEMS=d.items||[];
+    renderExtractedIPs();
+    const warn=(d.errors&&d.errors.length)?('（部分失败：'+d.errors[0]+'）'):'';
+    toast('✓ 成功提取 '+SHARE_IP_ITEMS.length+' 条实时可用去重 IP！直接点复制即可发给别人使用'+warn,'ok');
+    await loadProxyConfig();
+  }catch(e){toast(e.message,'err');}
+  if(b){b.disabled=false;b.textContent='⚡ 立即提取可用 IP';}
+}
+
+function showProxyFormatModal(title,it){
+  if(!it)return;
+  const rows=[
+    {lbl:'通用冒号格式（host:port:user:pass · 指纹浏览器/AdsPower/比特最常用）',val:it.format_colon,id:'pfColon'},
+    {lbl:'HTTP 代理 URL（http://user:pass@host:port · 插件/代码通用）',val:it.format_http,id:'pfHttp'},
+    {lbl:'SOCKS5 代理 URL（socks5://user:pass@host:port · agy.bykey.ai / 小火箭）',val:it.format_socks5,id:'pfSocks5'},
+    {lbl:'账密简写格式（user:pass@host:port）',val:it.format_user_host,id:'pfUserHost'},
+  ].filter(r=>r.val);
+  let html='<div class="hint" style="margin-bottom:10px">真实出口 IP：<b class="mono" style="color:#7dd3fc">'+escHtml(it.exit_ip||it.host)+'</b>'+
+    (it.region?(' · '+escHtml(it.region)):'')+(it.org?(' · '+escHtml(it.org)):'')+(it.slot?(' · 槽位 '+escHtml(it.slot)):'')+
+    '</div>';
+  for(const r of rows){
+    html+='<div class="field" style="margin-bottom:8px"><label>'+escHtml(r.lbl)+'</label>'+
+      '<div class="actions"><input id="'+r.id+'" class="mono" readonly value="'+escHtml(r.val)+'" style="flex:1">'+
+      '<button class="sm gold" data-cp-id="'+r.id+'">复制</button></div></div>';
+  }
+  showResultModal(title,html);
+  rows.forEach(r=>{
+    const btn=document.querySelector('[data-cp-id="'+r.id+'"]');
+    if(btn)btn.onclick=()=>copyText(r.val,'已复制：'+r.lbl.split('（')[0]);
+  });
+}
+
+async function inspectAccountProxyFormat(a){
+  try{
+    const d=await jpost('/api/local/proxy/resolve-record',{account_id:a.id,exit_ip:a.proxy_ip||''});
+    if(!d.ok)throw new Error(d.error||'无法还原该账号代理格式');
+    showProxyFormatModal('账号专属 IP 代理格式 · '+a.email,d.item);
+  }catch(e){
+    toast(e.message,'err');
+  }
+}
+
+async function resolveLedgerProxyFormat(r){
+  try{
+    const d=await jpost('/api/local/proxy/resolve-record',{exit_ip:r.exit_ip||'',proxy_slot:r.proxy_slot||''});
+    if(!d.ok)throw new Error(d.error||'无法还原该 IP 代理格式');
+    showProxyFormatModal('代理 IP 外发格式 · '+(r.exit_ip||r.proxy_slot),d.item);
+  }catch(e){
+    toast(e.message,'err');
   }
 }
 
@@ -1254,7 +1399,7 @@ async function loadProxyConfig(){
   const tb=$('#proxyIpTb');if(!tb)return;
   tb.innerHTML='';
   if(!list.length){
-    tb.innerHTML='<tr><td colspan="6" class="hint">尚无已分配的美国 IP 记录。开启授权窗口后，每个窗口分配的唯一美国出口 IP 将自动写入本机去重台账。</td></tr>';
+    tb.innerHTML='<tr><td colspan="7" class="hint">尚无已分配的美国 IP 记录。开启授权窗口或点击上方「提取可用 IP」后，唯一出口 IP 将自动写入本机去重台账。</td></tr>';
     return;
   }
   for(const r of list){
@@ -1264,8 +1409,12 @@ async function loadProxyConfig(){
     tr.appendChild(el('td',null,[r.region||r.country_code||'DIRECT',r.org||''].filter(Boolean).join(' · ')));
     tr.appendChild(el('td','mono',r.proxy_slot||'-'));
     tr.appendChild(el('td','mono',r.account_email||'(待提取)'));
-    const tdSt=el('td');tdSt.appendChild(el('span','b '+(r.status==='used'?'valid':'acc'),r.status==='used'?'已绑定账号':'已锁定窗口'));tr.appendChild(tdSt);
+    const tdSt=el('td');tdSt.appendChild(el('span','b '+(r.status==='used'?'valid':'acc'),r.status==='used'?'已绑定账号':'已锁定/外发'));tr.appendChild(tdSt);
     tr.appendChild(el('td','mono',fmtTime(r.allocated_at)));
+    const tdAct=el('td');tdAct.style.textAlign='right';
+    const cpBtn=el('button','sm soft','📋 提取格式');
+    cpBtn.onclick=async()=>{cpBtn.disabled=true;await resolveLedgerProxyFormat(r);cpBtn.disabled=false;};
+    tdAct.appendChild(cpBtn);tr.appendChild(tdAct);
     tb.appendChild(tr);
   }
 }

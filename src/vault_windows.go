@@ -799,6 +799,20 @@ func (v *LocalVault) UpdateAccount(id string, patch map[string]string) (*LocalAc
 	return nil, nil
 }
 
+// SetAccountBrowserSession binds a persistent isolated Chrome profile folder name
+// to a stored account so it can be reopened directly from the Local Account Library across restarts.
+func (v *LocalVault) SetAccountBrowserSession(id, browserSession string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.Accounts {
+		if v.data.Accounts[i].ID == id && !v.data.Accounts[i].Deleted {
+			v.data.Accounts[i].BrowserSession = strings.TrimSpace(browserSession)
+			return v.saveLocked()
+		}
+	}
+	return fmt.Errorf("账号不存在或已移除")
+}
+
 func (v *LocalVault) AddModelVerification(id string, mv LocalModelVerification) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()

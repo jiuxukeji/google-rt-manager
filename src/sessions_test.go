@@ -906,13 +906,10 @@ func TestKeepBrowserOpenAndSessionLifecycle(t *testing.T) {
 }
 
 func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
+	// 1) Entry login URL MUST NOT contain cloudshell or console.cloud.google.com
 	if strings.Contains(strings.ToLower(GoogleLoginURL), "cloudshell") || strings.Contains(strings.ToLower(GoogleLoginURL), "console.cloud.google.com") {
 		t.Fatalf("GoogleLoginURL must NOT target Cloud Shell, got %q", GoogleLoginURL)
 	}
-
-	prevCID, prevSec := getActiveOAuthClient()
-	setActiveOAuthClient("123456-test.apps.googleusercontent.com", "test-secret")
-	defer setActiveOAuthClient(prevCID, prevSec)
 
 	tmpDir := t.TempDir()
 	v, err := openLocalVault(filepath.Join(tmpDir, "vault.dpapi"))
@@ -932,15 +929,18 @@ func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Simulate post-login state (login_done)
 	mgr.mu.Lock()
 	mgr.sessions[sv.ID].Stage = "login_done"
 	mgr.sessions[sv.ID].LoginDetected = true
 	mgr.mu.Unlock()
 
+	// 2) Legacy "cloudshell" step MUST be rejected
 	if _, err := mgr.AdvanceStep(sv.ID, "cloudshell", false); err == nil {
 		t.Fatalf("expected AdvanceStep(cloudshell) to fail after Cloud Shell removal")
 	}
 
+	// 3) /login-done MUST reject bad state and render "登录完成" + /go-oauth link for valid state
 	noRedirectClient := &http.Client{
 		Timeout: 5 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -967,6 +967,7 @@ func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
 		t.Fatalf("unexpected /login-done response: status=%d body=%s", okResp.StatusCode, bodyStr)
 	}
 
+	// 4) Clicking "下一步：跳转 RT 提取界面 →" (/go-oauth) MUST 302 redirect directly to authURL & enter waiting stage
 	goResp, err := noRedirectClient.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/go-oauth?state=" + state)
 	if err != nil {
 		t.Fatal(err)
@@ -985,10 +986,6 @@ func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
 }
 
 func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
-	prevCID, prevSec := getActiveOAuthClient()
-	setActiveOAuthClient("123456-test.apps.googleusercontent.com", "test-secret")
-	defer setActiveOAuthClient(prevCID, prevSec)
-
 	tmpDir := t.TempDir()
 	v, err := openLocalVault(filepath.Join(tmpDir, "vault_role.dpapi"))
 	if err != nil {
@@ -997,6 +994,7 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 	mgr := newSessionManager(30*time.Second, "", true, v, 0)
 	defer mgr.ShutdownAll()
 
+	// 1) Session /set-role endpoint right after login_done (CSRF protected + sets parent role)
 	sv, _, err := mgr.Prepare(false, "mom-sess", "ultra5x", &SessionCredentials{Email: "mom@gmail.com"})
 	if err != nil {
 		t.Fatal(err)
@@ -1038,6 +1036,7 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 		t.Fatalf("expected /login-done to display locked parent badge after /set-role, got: %s", string(doneBody))
 	}
 
+	// 2) Upsert parent account MUST auto-lock; re-upserting without role MUST preserve parent lock
 	parentAcct, err := v.UpsertAccount(LocalOAuthAccount{
 		Email:        "mom@gmail.com",
 		RefreshToken: "1//0g_parent_token_001",
@@ -1073,6 +1072,7 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 		t.Fatalf("child account MUST NOT be locked, got role=%q locked=%v", childAcct.AccountRole, childAcct.Locked)
 	}
 
+	// 3) CleanupRevokedAccounts MUST protect locked parent even if revoked, while cleaning revoked child
 	_, _ = v.UpdateAccount(parentAcct.ID, map[string]string{"status": "revoked"})
 	_, _ = v.UpdateAccount(childAcct.ID, map[string]string{"status": "revoked"})
 	removed, skippedLocked, _, err := v.CleanupRevokedAccounts()
@@ -1086,6 +1086,7 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 		t.Fatalf("locked parent MUST NOT be deleted by CleanupRevokedAccounts!")
 	}
 
+	// 4) Unconfirmed demote & unconfirmed delete MUST be blocked
 	if _, needConfirm, err := v.SetAccountRole(parentAcct.ID, "child", false); err == nil || !needConfirm {
 		t.Fatalf("expected demoting locked parent without confirmUnlock to fail with needConfirm=true")
 	}
@@ -1096,6 +1097,7 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 		t.Fatalf("expected mismatched confirmEmail parent delete to be blocked")
 	}
 
+	// 5) Confirmed demote -> unlock -> re-lock -> confirmed delete -> confirmed purge
 	demoted, needConfirm, err := v.SetAccountRole(parentAcct.ID, "child", true)
 	if err != nil || needConfirm || demoted.AccountRole != "child" || demoted.Locked {
 		t.Fatalf("expected confirmed demote to succeed and unlock, got %+v err=%v", demoted, err)
@@ -1166,6 +1168,7 @@ func TestGoogleValidationURLAllowlistAndValidationHealthStatus(t *testing.T) {
 		t.Fatalf("CleanupRevokedAccounts MUST NOT remove validation_required valid RT, got removed=%d err=%v", removed, err)
 	}
 
+	// Verify auth_success_gemini unlock detection (MUST reject continue= query param while still on accounts.google.com!)
 	if isValidationUnlockURL("https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini") {
 		t.Fatalf("MUST NOT treat accounts.google.com continue= query param as unlocked!")
 	}
@@ -1181,9 +1184,12 @@ func TestGoogleValidationURLAllowlistAndValidationHealthStatus(t *testing.T) {
 }
 
 func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
+	// 1) Semver comparison
 	if compareSemver("1.3.0", "1.2.9") != 1 || compareSemver("1.10.0", "1.3.0") != 1 || compareSemver("v1.3.0", "1.3.0") != 0 || compareSemver("1.2.0", "1.3.0") != -1 {
 		t.Fatalf("compareSemver failed basic ordering checks")
 	}
+
+	// 2) OSS download URL allowlist
 	if !isAllowedOSSUpdateDownloadURL("https://raw.githubusercontent.com/jiuxukeji/google-rt-manager/main/releases/google.exe") {
 		t.Fatalf("expected official raw.githubusercontent.com repo URL to be allowed")
 	}
@@ -1198,6 +1204,7 @@ func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
 		}
 	}
 
+	// 3) Encrypted portable bundle export -> wrong passphrase fails -> merge import into target vault preserves parent lock & updates in-place!
 	v1, err := openLocalVault(filepath.Join(t.TempDir(), "src_vault.dpapi"))
 	if err != nil {
 		t.Fatal(err)
@@ -1238,14 +1245,19 @@ func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Pre-populate v2 with an existing account that MUST NOT be deleted by merge import!
 	_, _ = v2.UpsertAccount(LocalOAuthAccount{
 		Email:        "existing@gmail.com",
 		RefreshToken: "1//0g_existing_stay",
 		AccountRole:  "child",
 	})
+
+	// Wrong passphrase MUST fail
 	if _, err := v2.MergeImportPayload(string(encBytes), "WrongPass"); err == nil {
 		t.Fatalf("expected wrong passphrase to fail decryption")
 	}
+
+	// Correct passphrase MUST merge cleanly
 	rep, err := v2.MergeImportPayload(string(encBytes), "StrongPass#2026")
 	if err != nil {
 		t.Fatalf("MergeImportPayload encrypted failed: %v", err)
@@ -1257,6 +1269,7 @@ func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
 		t.Fatalf("expected 3 total accounts after non-destructive merge, got %d", len(v2.ListAccounts(false)))
 	}
 
+	// 4) Batch text in-place update on locked parent MUST update RT & note WITHOUT unlocking or demoting parent!
 	batchTxt := "mom@gmail.com----1//0g_mom_v2_refreshed----child----ultra20x----升级备注\nnewkid@gmail.com----1//0g_newkid_01----child----pro----新子号"
 	rep2, err := v2.MergeImportPayload(batchTxt, "")
 	if err != nil {
@@ -1274,6 +1287,143 @@ func TestSemverUpdaterAllowlistAndEncryptedMergeBackup(t *testing.T) {
 	}
 	if foundMom == nil || foundMom.AccountRole != "parent" || !foundMom.Locked || foundMom.TierTag != "ultra20x" || foundMom.Note != "升级备注" {
 		t.Fatalf("locked parent MUST stay locked parent while updating RT/tier/note in-place, got %+v", foundMom)
+	}
+}
+
+func TestPersistentAccountBrowserProfilesAndProxyFormatExport(t *testing.T) {
+	// 1) Persistent per-account browser profile MUST survive sweepStaleProfiles and ShutdownAll!
+	tmpDir := t.TempDir()
+	v, err := openLocalVault(filepath.Join(tmpDir, "vault_prof.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:          "sticky@gmail.com",
+		RefreshToken:   "1//0g_sticky_test",
+		AccountRole:    "parent",
+		BrowserSession: "abcdef0123456789abcdef01",
+		ProxyIP:        "47.163.42.76",
+		ProxyCountry:   "US",
+		ProxyRegion:    "California / Los Angeles",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newSessionManager(30*time.Second, "", true, v, 0)
+	mgr.rootDir = filepath.Join(tmpDir, "profiles")
+	_ = os.MkdirAll(mgr.rootDir, 0o700)
+
+	// Create 3 dirs: saved account's session dir, saved account's acct_ dir, and an orphaned temp session dir
+	savedSessDir := filepath.Join(mgr.rootDir, "abcdef0123456789abcdef01")
+	savedAcctDir := filepath.Join(mgr.rootDir, "acct_"+acct.ID)
+	orphanDir := filepath.Join(mgr.rootDir, "111122223333444455556666")
+	for _, d := range []string{savedSessDir, savedAcctDir, orphanDir} {
+		_ = os.MkdirAll(filepath.Join(d, "Default", "Network"), 0o700)
+		_ = os.WriteFile(filepath.Join(d, "Default", "Network", "Cookies"), []byte("cookie_data"), 0o600)
+		oldTime := time.Now().Add(-2 * time.Hour)
+		_ = os.Chtimes(d, oldTime, oldTime)
+	}
+
+	if !hasChromeProfileCookies(savedSessDir) {
+		t.Fatalf("expected hasChromeProfileCookies=true for dir with Cookies file")
+	}
+	if u := resolveAccountBrowserTargetURL("sticky@gmail.com", "account", true); u != GoogleAccountHomeURL {
+		t.Fatalf("expected %s for logged-in profile, got %s", GoogleAccountHomeURL, u)
+	}
+	if u := resolveAccountBrowserTargetURL("sticky@gmail.com", "account", false); !strings.Contains(u, "ServiceLogin") || !strings.Contains(u, "sticky%40gmail.com") {
+		t.Fatalf("expected pre-filled ServiceLogin URL for fresh profile, got %s", u)
+	}
+
+	mgr.sweepStaleProfiles()
+	if _, err := os.Stat(savedSessDir); err != nil {
+		t.Fatalf("sweepStaleProfiles MUST preserve saved account BrowserSession dir! err=%v", err)
+	}
+	if _, err := os.Stat(savedAcctDir); err != nil {
+		t.Fatalf("sweepStaleProfiles MUST preserve saved account acct_<id> dir! err=%v", err)
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("sweepStaleProfiles MUST clean truly orphaned old session dir")
+	}
+
+	// Register a session bound to savedAcct and call ShutdownAll -> profile MUST remain intact!
+	mgr.mu.Lock()
+	mgr.sessions["abcdef0123456789abcdef01"] = &Session{
+		ID:             "abcdef0123456789abcdef01",
+		Stage:          "done",
+		SavedAccountID: acct.ID,
+		ProfileDir:     savedSessDir,
+	}
+	mgr.mu.Unlock()
+	mgr.ShutdownAll()
+	if _, err := os.Stat(savedSessDir); err != nil {
+		t.Fatalf("ShutdownAll MUST preserve saved account profile dir! err=%v", err)
+	}
+
+	// 2) Shareable proxy IP format generation & ledger reconstruction (Webshare + Custom SOCKS5)
+	wsSpec := &UpstreamProxySpec{
+		Provider:    "webshare",
+		Scheme:      "http",
+		Host:        "p.webshare.io",
+		Port:        80,
+		Username:    "demoUser-US-7",
+		Password:    "p@ss#123",
+		ExitIP:      "76.34.238.75",
+		CountryCode: "US",
+		Region:      "Ohio / Lorain",
+		Org:         "AS7922 Comcast",
+		Slot:        "US-7",
+	}
+	expWS := buildExportedProxyItem(wsSpec, 145)
+	if expWS.FormatColon != "p.webshare.io:80:demoUser-US-7:p@ss#123" {
+		t.Fatalf("unexpected FormatColon: %q", expWS.FormatColon)
+	}
+	if expWS.FormatHTTP != "http://demoUser-US-7:p%40ss%23123@p.webshare.io:80" {
+		t.Fatalf("unexpected FormatHTTP: %q", expWS.FormatHTTP)
+	}
+	if expWS.FormatSOCKS5 != "socks5://demoUser-US-7:p%40ss%23123@p.webshare.io:80" {
+		t.Fatalf("unexpected FormatSOCKS5: %q", expWS.FormatSOCKS5)
+	}
+
+	customSpec := &UpstreamProxySpec{
+		Provider:    "custom",
+		Scheme:      "socks5",
+		Host:        "198.51.100.20",
+		Port:        1080,
+		Username:    "u1",
+		Password:    "pw1",
+		ExitIP:      "198.51.100.20",
+		CountryCode: "US",
+		Slot:        "198.51.100.20:1080",
+	}
+	expCust := buildExportedProxyItem(customSpec, 88)
+	if expCust.FormatSOCKS5 != "socks5://u1:pw1@198.51.100.20:1080" || expCust.FormatHTTP != "" {
+		t.Fatalf("custom socks5 format mismatch: %+v", expCust)
+	}
+
+	// 3) Reconstruct sticky Webshare proxy format from account/ledger record
+	en := true
+	_, err = v.SaveProxyConfig("dummy_key_12345678", &en, "wsbaseuser", "wssecretpw", "backbone", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okRes, _, _ := v.ReserveUniqueExitIP(UsedProxyIPRecord{
+		ExitIP:       "47.163.42.76",
+		ProxySlot:    "US-3",
+		CountryCode:  "US",
+		Region:       "California / Los Angeles",
+		AccountID:    acct.ID,
+		AccountEmail: acct.Email,
+	})
+	if !okRes {
+		t.Fatalf("expected ReserveUniqueExitIP to succeed")
+	}
+	resolved, err := resolveExportedProxyFromRecord(v, "", "", acct.ID, "")
+	if err != nil {
+		t.Fatalf("resolveExportedProxyFromRecord by accountID failed: %v", err)
+	}
+	if resolved.FormatColon != "p.webshare.io:80:wsbaseuser-US-3:wssecretpw" || resolved.ExitIP != "47.163.42.76" {
+		t.Fatalf("unexpected resolved proxy: %+v", resolved)
 	}
 }
 

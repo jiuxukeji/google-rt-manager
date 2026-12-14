@@ -388,6 +388,7 @@ func allocateUniqueUSProxyLocal(vault *LocalVault, sessionID, accountEmail, cliP
 	if !cfg.Enabled || cfg.ProxyUsername == "" || cfg.ProxyPassword == "" {
 		return allocatedUSProxyResult{Enabled: false, OK: true}
 	}
+	isRealProbe := probeFn == nil
 	if probeFn == nil {
 		probeFn = probeWebshareSlotLocal
 	}
@@ -459,6 +460,7 @@ func allocateUniqueUSProxyLocal(vault *LocalVault, sessionID, accountEmail, cliP
 	}
 
 	// Backbone residential US mode: atomic unique slot + live US exit-IP probe + atomic UNIQUE exit_ip reservation!
+	directDialTimeouts := 0
 	for attempt := 1; attempt <= 12; attempt++ {
 		slotNum := vault.NextProxySlot()
 		slotLabel := fmt.Sprintf("US-%d", slotNum)
@@ -474,6 +476,19 @@ func allocateUniqueUSProxyLocal(vault *LocalVault, sessionID, accountEmail, cliP
 		pr := probeFn(spec, cliProxy)
 		if !pr.OK {
 			lastErr = slotLabel + ": " + pr.Error
+			if isRealProbe && detectLocalChainProxy(cliProxy) == "" {
+				lowErr := strings.ToLower(pr.Error)
+				if strings.Contains(lowErr, "timeout") || strings.Contains(lowErr, "i/o timeout") || strings.Contains(lowErr, "eof") || strings.Contains(lowErr, "actively refused") || strings.Contains(lowErr, "connection refused") {
+					directDialTimeouts++
+					if directDialTimeouts >= 2 {
+						return allocatedUSProxyResult{
+							Enabled: true,
+							OK:      false,
+							Error:   "当前电脑未检测到本机代理软件，且当前 Wi-Fi 无法直连海外 Webshare 网关（普通国内 Wi-Fi 请先开启 Clash / v2rayN，软件会自动识别 7890/7897/10809 端口；或切换可访问外网的 Wi-Fi/软路由）",
+						}
+					}
+				}
+			}
 			continue
 		}
 		if pr.CountryCode != "US" {
@@ -581,6 +596,23 @@ func allocateCustomPoolProxyLocal(vault *LocalVault, sessionID, accountEmail, cl
 	}
 }
 
+func ensureWebshareSyncedLocal(vault *LocalVault, cliProxy string) (LocalProxyConfig, error) {
+	cfg := vault.GetProxyConfigSecret()
+	if !cfg.Enabled || cfg.APIKey == "" {
+		return cfg, nil
+	}
+	if cfg.ProxyUsername != "" && cfg.ProxyPassword != "" {
+		return cfg, nil
+	}
+	info, err := fetchWebshareConfigLocal(cfg.APIKey, cliProxy)
+	if err != nil {
+		return cfg, err
+	}
+	en := true
+	_, _ = vault.SaveProxyConfig(cfg.APIKey, &en, info.Username, info.Password, info.Mode, info.USPoolCount)
+	return vault.GetProxyConfigSecret(), nil
+}
+
 // allocateSessionProxyLocal chooses between custom proxy IP pool and Webshare US pool based on user config.
 func allocateSessionProxyLocal(vault *LocalVault, sessionID, accountEmail, cliProxy string, recordUsage bool) allocatedUSProxyResult {
 	if vault == nil {
@@ -591,6 +623,22 @@ func allocateSessionProxyLocal(vault *LocalVault, sessionID, accountEmail, cliPr
 		return allocatedUSProxyResult{Enabled: false, OK: true}
 	}
 	hasCustom := len(cfg.CustomProxies) > 0
+	needWS := cfg.ProxySource == "webshare" || (cfg.ProxySource != "custom" && !hasCustom)
+	if needWS && cfg.APIKey != "" && (cfg.ProxyUsername == "" || cfg.ProxyPassword == "") {
+		synced, sErr := ensureWebshareSyncedLocal(vault, cliProxy)
+		if sErr != nil {
+			hint := ""
+			if detectLocalChainProxy(cliProxy) == "" {
+				hint = "（检测到当前为纯国内直连 Wi-Fi 且未开启本机代理：请先打开 Clash / v2rayN，或连接可访问外网的 Wi-Fi / 软路由后重试）"
+			}
+			return allocatedUSProxyResult{
+				Enabled: true,
+				OK:      false,
+				Error:   "同步 Webshare 美国流量 IP 池失败：" + sErr.Error() + hint,
+			}
+		}
+		cfg = synced
+	}
 	hasWS := cfg.ProxyUsername != "" && cfg.ProxyPassword != ""
 	switch cfg.ProxySource {
 	case "custom":
@@ -612,4 +660,228 @@ func allocateSessionProxyLocal(vault *LocalVault, sessionID, accountEmail, cliPr
 		}
 		return allocatedUSProxyResult{Enabled: false, OK: true}
 	}
+}
+
+// ExportedProxyItem holds all mainstream copy-ready proxy string formats so the user
+// can directly copy and share a verified proxy IP with another person, fingerprint browser, or platform.
+type ExportedProxyItem struct {
+	Provider       string `json:"provider"`
+	Scheme         string `json:"scheme"`
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	Username       string `json:"username,omitempty"`
+	Password       string `json:"password,omitempty"`
+	ExitIP         string `json:"exit_ip"`
+	CountryCode    string `json:"country_code"`
+	Region         string `json:"region"`
+	Org            string `json:"org"`
+	Slot           string `json:"slot"`
+	LatencyMs      int64  `json:"latency_ms,omitempty"`
+	FormatColon    string `json:"format_colon"`     // host:port:user:pass (or host:port)
+	FormatHTTP     string `json:"format_http"`      // http://user:pass@host:port
+	FormatSOCKS5   string `json:"format_socks5"`    // socks5://user:pass@host:port
+	FormatUserHost string `json:"format_user_host"` // user:pass@host:port
+	FormatLineMeta string `json:"format_line_meta"` // host:port:user:pass # US | ExitIP | Region
+}
+
+func buildExportedProxyItem(spec *UpstreamProxySpec, latencyMs int64) ExportedProxyItem {
+	if spec == nil {
+		return ExportedProxyItem{}
+	}
+	scheme := strings.ToLower(strings.TrimSpace(spec.Scheme))
+	if scheme == "" {
+		scheme = "http"
+	}
+	host := strings.TrimSpace(spec.Host)
+	port := spec.Port
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	user := spec.Username
+	pass := spec.Password
+
+	hasAuth := user != "" || pass != ""
+	var formatColon, formatUserHost, authURLPrefix string
+	if hasAuth {
+		formatColon = fmt.Sprintf("%s:%d:%s:%s", host, port, user, pass)
+		authURLPrefix = url.UserPassword(user, pass).String() + "@"
+		formatUserHost = fmt.Sprintf("%s:%s@%s", user, pass, hostPort)
+	} else {
+		formatColon = hostPort
+		formatUserHost = hostPort
+	}
+
+	var formatHTTP, formatSOCKS5 string
+	if strings.EqualFold(spec.Provider, "webshare") {
+		// Webshare backbone & static endpoints natively support BOTH HTTP and SOCKS5 on the same host:port & creds!
+		formatHTTP = "http://" + authURLPrefix + hostPort
+		formatSOCKS5 = "socks5://" + authURLPrefix + hostPort
+	} else if scheme == "socks5" || scheme == "socks5h" {
+		formatSOCKS5 = scheme + "://" + authURLPrefix + hostPort
+		formatHTTP = ""
+	} else {
+		formatHTTP = scheme + "://" + authURLPrefix + hostPort
+		formatSOCKS5 = ""
+	}
+
+	metaParts := []string{}
+	if spec.CountryCode != "" {
+		metaParts = append(metaParts, spec.CountryCode)
+	}
+	if spec.ExitIP != "" {
+		metaParts = append(metaParts, "出口 "+spec.ExitIP)
+	}
+	if spec.Region != "" {
+		metaParts = append(metaParts, spec.Region)
+	}
+	if spec.Slot != "" {
+		metaParts = append(metaParts, spec.Slot)
+	}
+	lineMeta := formatColon
+	if len(metaParts) > 0 {
+		lineMeta = formatColon + "  # " + strings.Join(metaParts, " | ")
+	}
+
+	return ExportedProxyItem{
+		Provider:       spec.Provider,
+		Scheme:         scheme,
+		Host:           host,
+		Port:           port,
+		Username:       user,
+		Password:       pass,
+		ExitIP:         spec.ExitIP,
+		CountryCode:    spec.CountryCode,
+		Region:         spec.Region,
+		Org:            spec.Org,
+		Slot:           spec.Slot,
+		LatencyMs:      latencyMs,
+		FormatColon:    formatColon,
+		FormatHTTP:     formatHTTP,
+		FormatSOCKS5:   formatSOCKS5,
+		FormatUserHost: formatUserHost,
+		FormatLineMeta: lineMeta,
+	}
+}
+
+// resolveExportedProxyFromRecord reconstructs the exact copy-ready proxy formats for a previously
+// allocated Webshare sticky slot (e.g. US-1 / static ip:port) or custom pool entry so the user can
+// share an account's exact IP (or any ledger IP) with someone else at any time.
+func resolveExportedProxyFromRecord(vault *LocalVault, exitIP, proxySlot, accountID, cliProxy string) (*ExportedProxyItem, error) {
+	if vault == nil {
+		return nil, fmt.Errorf("本地加密库未初始化")
+	}
+	exitIP = strings.TrimSpace(exitIP)
+	proxySlot = strings.TrimSpace(proxySlot)
+	accountID = strings.TrimSpace(accountID)
+
+	var region, org, country string
+	if accountID != "" {
+		if acct, ok := vault.GetAccount(accountID); ok && !acct.Deleted {
+			if exitIP == "" {
+				exitIP = strings.TrimSpace(acct.ProxyIP)
+			}
+			country = acct.ProxyCountry
+			region = acct.ProxyRegion
+		}
+	}
+	// Look up full ledger entry by exitIP or proxySlot to recover sticky slot + region metadata
+	if exitIP != "" || proxySlot != "" {
+		for _, rec := range vault.ListUsedProxyIPs(50000) {
+			if (exitIP != "" && strings.EqualFold(rec.ExitIP, exitIP)) ||
+				(proxySlot != "" && strings.EqualFold(rec.ProxySlot, proxySlot)) {
+				if proxySlot == "" {
+					proxySlot = strings.TrimSpace(rec.ProxySlot)
+				}
+				if exitIP == "" {
+					exitIP = strings.TrimSpace(rec.ExitIP)
+				}
+				if country == "" {
+					country = rec.CountryCode
+				}
+				if region == "" {
+					region = rec.Region
+				}
+				if org == "" {
+					org = rec.Org
+				}
+				break
+			}
+		}
+	}
+
+	cfg, sErr := ensureWebshareSyncedLocal(vault, cliProxy)
+	if sErr != nil {
+		cfg = vault.GetProxyConfigSecret()
+	}
+
+	// 1. Check Custom Proxy Pool exact match (by host:port slot or host == exitIP)
+	for _, raw := range cfg.CustomProxies {
+		spec, pErr := parseDirectProxySpec(raw)
+		if pErr != nil || spec == nil {
+			continue
+		}
+		hp := fmt.Sprintf("%s:%d", spec.Host, spec.Port)
+		if (proxySlot != "" && (strings.EqualFold(proxySlot, hp) || strings.EqualFold(proxySlot, spec.Slot))) ||
+			(exitIP != "" && strings.EqualFold(spec.Host, exitIP)) {
+			spec.ExitIP = exitIP
+			if spec.ExitIP == "" {
+				spec.ExitIP = spec.Host
+			}
+			spec.CountryCode = country
+			spec.Region = region
+			spec.Org = org
+			item := buildExportedProxyItem(spec, 0)
+			spec.Wipe()
+			return &item, nil
+		}
+		spec.Wipe()
+	}
+
+	// 2. Webshare Backbone Sticky Slot (e.g. "US-1", "US-2")
+	if strings.HasPrefix(strings.ToUpper(proxySlot), "US-") && cfg.ProxyUsername != "" && cfg.ProxyPassword != "" {
+		slotNorm := strings.ToUpper(proxySlot)
+		spec := &UpstreamProxySpec{
+			Provider:    "webshare",
+			Scheme:      "http",
+			Host:        webshareBackboneHost,
+			Port:        webshareBackbonePort,
+			Username:    cfg.ProxyUsername + "-" + slotNorm,
+			Password:    cfg.ProxyPassword,
+			ExitIP:      exitIP,
+			CountryCode: "US",
+			Region:      region,
+			Org:         org,
+			Slot:        slotNorm,
+		}
+		item := buildExportedProxyItem(spec, 0)
+		spec.Wipe()
+		return &item, nil
+	}
+
+	// 3. Webshare Direct Static IP ("ip:port")
+	if strings.Contains(proxySlot, ":") && cfg.ProxyUsername != "" && cfg.ProxyPassword != "" {
+		if h, pStr, err := net.SplitHostPort(proxySlot); err == nil {
+			if pNum, pErr := strconv.Atoi(pStr); pErr == nil && pNum > 0 {
+				spec := &UpstreamProxySpec{
+					Provider:    "webshare",
+					Scheme:      "http",
+					Host:        h,
+					Port:        pNum,
+					Username:    cfg.ProxyUsername,
+					Password:    cfg.ProxyPassword,
+					ExitIP:      exitIP,
+					CountryCode: "US",
+					Region:      region,
+					Org:         org,
+					Slot:        proxySlot,
+				}
+				if spec.ExitIP == "" {
+					spec.ExitIP = h
+				}
+				item := buildExportedProxyItem(spec, 0)
+				spec.Wipe()
+				return &item, nil
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("未找到该记录对应的代理槽位凭据（可能属于历史手工直连 IP 或未同步代理池，可点击「立即提取可用 IP」重新提取新节点）")
 }

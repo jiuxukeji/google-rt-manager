@@ -1,8 +1,8 @@
 {
-    "version":  "1.3.0",
-    "sha256":  "6b1e97e65672c1961c77e420e57843d9d79cecd0dfa31f2f114d4de3fee32445",
-    "size":  9421312,
+    "version":  "1.3.1",
+    "sha256":  "7539b8948fb3d148da4197c6b1a1ff56b5c131e2a775053111aafe260d6649eb",
+    "size":  9481216,
     "download_url":  "https://raw.githubusercontent.com/jiuxukeji/google-rt-manager/main/releases/google%E8%BD%AC%E5%8F%91%E7%AE%A1%E7%90%86.exe",
-    "published_at":  "2026-12-14T09:55:15Z",
-    "notes":  "v1.3.0: 1. 新增一键原地在线更新（SHA-256 + PE 校验、更新前自动 DPAPI 备份、原子无缝切换重启，100% 保留全部账号与锁定母号）；2. 新增跨机/换版便携备份与非破坏性增量合并导入（支持 PBKDF2 + AES-256-GCM 加密 .kpbackup、JSON、批量文本合并，不覆盖清空现有库且保留母号锁）。"
+    "published_at":  "2026-12-14T10:39:57Z",
+    "notes":  "v1.3.1: 1. 本地账号库每行新增「🌐 打开谷歌」按钮，按账号永久保留独立 Chrome 登录缓存（重启/更新绝不丢失登录态）；2. 新增「📤 一键提取可用代理 IP 格式给别人用」（支持 1~20 条实时探活去重，自动输出 host:port:user:pass / http:// / socks5:// / user:pass@host:port / 带地区注释 5 种格式），账号库 IP 徽章与去重台账均支持一键提取外发格式。"
 }

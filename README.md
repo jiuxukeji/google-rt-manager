@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.3.0）
+# google转发管理（开源免费无限版 · v1.3.1）
 
-[![Version: v1.3.0](https://img.shields.io/badge/Version-v1.3.0-0ea5e9.svg)](#)
+[![Version: v1.3.1](https://img.shields.io/badge/Version-v1.3.1-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
