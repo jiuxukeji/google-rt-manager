@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.1 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.2 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -429,6 +429,7 @@
               </h2>
               <div class="actions">
                 <button class="gold sm" onclick="openBykeyBatchModal()">📦 批量账号 JSON 提交 / 导出</button>
+                <button class="soft sm" id="btnBkSiteStatus" onclick="checkBykeySiteStatus()">🩺 检测网站状态</button>
                 <button class="soft sm" id="btnBkFetchOpts" onclick="fetchBykeyOptions()">🔄 连接 & 拉取投递批次</button>
                 <button class="primary sm" id="btnBkSave" onclick="saveBykeyConfig()">💾 保存台子配置</button>
               </div>
@@ -479,6 +480,7 @@
               </label>
               <span class="hint mono" id="bkStatusHint">未配置</span>
             </div>
+            <div id="bkSiteStatusBanner" style="margin-top:8px;display:none"></div>
           </div>
 
           <!-- Add / Manage Parent Account Card -->
@@ -733,7 +735,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.1.1 MIT Open Source</span>
+      <span class="sb-item mono">v1.1.2 MIT Open Source</span>
     </div>
   </footer>
 </div>

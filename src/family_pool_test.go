@@ -3,6 +3,9 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -499,5 +502,174 @@ func TestConfigurable5hThresholdHigh5hProactivePushAndBugRegressions(t *testing.
 	parsedArr := parseRTBatchText(arrJSON, "")
 	if len(parsedArr) != 1 || parsedArr[0].ProxyURL != "http://u:p@1.2.3.4:8080" {
 		t.Fatalf("JSON array per-row proxy_url parsing failed: %+v", parsedArr)
+	}
+}
+
+func TestBykeySiteStatusDiagnosticsAndQueueRollbackOnFailure(t *testing.T) {
+	mode := "ready"
+	nextClaim := time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "cloudflare":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><title>Just a moment...</title><body>Cloudflare</body></html>"))
+			return
+		case "maintenance":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"message":"system under maintenance"}`))
+			return
+		case "ratelimit":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"too many requests"}`))
+			return
+		case "auth_fail":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"invalid credentials"}`))
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open/v1/auth/token":
+			_, _ = w.Write([]byte(`{"access_token":"tok_test_123","token_type":"Bearer","expires_in":3600}`))
+		case "/open/v1/intake/options":
+			switch mode {
+			case "no_batches":
+				_, _ = w.Write([]byte(`{"templates":[],"quota":{"canCreate":false,"sharedAvailable":0}}`))
+			case "no_quota":
+				_, _ = fmt.Fprintf(w, `{"templates":[{"templateKey":"agy-paygo","templateRevision":1,"name":"AGY跑付","credentialTypes":["AGY_REFRESH_TOKEN"],"batches":[{"batchId":"b1","code":"agy_01","name":"按量批次"}]}],"quota":{"canCreate":false,"sharedAvailable":0,"sharedHeld":1,"dedicatedAvailable":0,"nextClaimAt":%q}}`, nextClaim)
+			default:
+				_, _ = w.Write([]byte(`{"templates":[{"templateKey":"agy-paygo","templateRevision":1,"name":"AGY跑付","credentialTypes":["AGY_REFRESH_TOKEN"],"batches":[{"batchId":"b1","code":"agy_01","name":"按量批次"}]}],"quota":{"canCreate":true,"sharedAvailable":12,"sharedHeld":2,"dedicatedAvailable":3}}`))
+			}
+		case "/open/v1/intake/quota/claim":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"shared quota empty"}`))
+		case "/open/v1/intake/jobs":
+			if mode == "single_reject" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"email already exists in pool"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"item":{"jobId":"j1","accountId":"a1","email":"ok@gmail.com","state":"completed"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "site_diag.dpapi"))
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+	en, claim := true, true
+	baseURL, user, pass := srv.URL, "tester@example.com", "pass123"
+	if _, err := v.SaveBykeyConfig(BykeyConfigPatch{
+		Enabled:        &en,
+		BaseURL:        &baseURL,
+		Username:       &user,
+		Password:       &pass,
+		AutoClaimQuota: &claim,
+	}); err != nil {
+		t.Fatalf("SaveBykeyConfig: %v", err)
+	}
+
+	pm := newPlatformManager(v, "")
+	bc := newBykeyClient(v, "")
+	fm := newFamilyManager(v, pm, bc, "")
+
+	// 1) Ready state (camelCase quota parsing!)
+	mode = "ready"
+	ss := bc.DiagnoseSiteStatus(true)
+	if ss.StatusCode != "ready" || !ss.Reachable || !ss.AuthOK || ss.OpenBatchCount != 1 || ss.Quota == nil || !ss.Quota.CanCreate || ss.Quota.SharedAvailable != 12 {
+		t.Fatalf("expected ready site with sharedAvailable=12, got %+v", ss)
+	}
+
+	// 2) No quota + PushNextStandbyChild MUST fail with site_status=no_quota, emit bykey_site_issue alert, AND restore healthy standby RT back to queue head!
+	mode = "no_quota"
+	pv, err := fm.SaveParent(FamilyParentAccount{
+		Email:            "sitecheck.parent@gmail.com",
+		TierLabel:        "g1-ultra-tier",
+		MaxChildren:      5,
+		AutoOnboardBykey: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = v.EnqueueFamilyStandbyChildren(pv.ID, []FamilyStandbyChild{
+		{Email: "healthy.child@gmail.com", RefreshToken: "1//0gHEALTHY_STANDBY_RT_999999999"},
+	})
+	fm.healthCheckHook = func(rt, _ string) AccountHealthSnapshot {
+		q := 100.0
+		return AccountHealthSnapshot{OK: true, Email: "healthy.child@gmail.com", LivenessStatus: "alive", Quota5hPct: &q}
+	}
+	pushRes := fm.PushNextStandbyChild(pv.ID, "测试推号", "manual_bykey_push")
+	if pushRes.OK || pushRes.SiteStatus == nil || pushRes.SiteStatus.StatusCode != "no_quota" {
+		t.Fatalf("expected failed push with site_status=no_quota, got %+v", pushRes)
+	}
+	if !pushRes.RestoredRT || pushRes.QueueLeft != 1 {
+		t.Fatalf("healthy standby RT MUST be restored to queue head on website-side failure! got %+v", pushRes)
+	}
+	if pushRes.SiteStatus.NextClaimRemainMin == nil || *pushRes.SiteStatus.NextClaimRemainMin < 10 {
+		t.Fatalf("expected next_claim_remain_min ~15m, got %+v", pushRes.SiteStatus.NextClaimRemainMin)
+	}
+	foundSiteAlert := false
+	for _, al := range v.ListFamilyAlerts(20) {
+		if al.AlertType == "bykey_site_issue" && strings.Contains(al.Message, "当前网站情况") {
+			foundSiteAlert = true
+		}
+	}
+	if !foundSiteAlert {
+		t.Fatalf("expected bykey_site_issue alert mentioning 当前网站情况")
+	}
+
+	// 3) No batches -> batch submit fails with status_code=no_batches AND still provides ExportJSON fallback!
+	mode = "no_batches"
+	batchRes := bc.SubmitBatchChildRTs([]BykeyBatchItemInput{
+		{Email: "a@gmail.com", RefreshToken: "1//0gBATCH_FALLBACK_RT_111111111"},
+	}, "")
+	if batchRes.OK || batchRes.SiteStatus == nil || batchRes.SiteStatus.StatusCode != "no_batches" || !strings.Contains(batchRes.ExportJSON, "a@gmail.com") {
+		t.Fatalf("expected no_batches + fallback ExportJSON, got %+v", batchRes)
+	}
+
+	// 4) Cloudflare 403 HTML -> status_code=cloudflare_blocked
+	mode = "cloudflare"
+	bc.InvalidateToken()
+	if s := bc.DiagnoseSiteStatus(true); s.StatusCode != "cloudflare_blocked" {
+		t.Fatalf("expected cloudflare_blocked, got %+v", s)
+	}
+
+	// 5) 503 Maintenance -> status_code=maintenance_5xx
+	mode = "maintenance"
+	bc.InvalidateToken()
+	if s := bc.DiagnoseSiteStatus(true); s.StatusCode != "maintenance_5xx" || s.HTTPStatus != 503 {
+		t.Fatalf("expected maintenance_5xx (503), got %+v", s)
+	}
+
+	// 6) 429 Rate Limit -> status_code=rate_limited with Retry-After in Summary
+	mode = "ratelimit"
+	bc.InvalidateToken()
+	if s := bc.DiagnoseSiteStatus(true); s.StatusCode != "rate_limited" || !strings.Contains(s.Summary, "30 秒") {
+		t.Fatalf("expected rate_limited with 30s hint, got %+v", s)
+	}
+
+	// 7) 401 Auth Fail -> status_code=auth_failed
+	mode = "auth_fail"
+	bc.InvalidateToken()
+	if s := bc.DiagnoseSiteStatus(true); s.StatusCode != "auth_failed" {
+		t.Fatalf("expected auth_failed, got %+v", s)
+	}
+
+	// 8) Site is READY, but single account rejected (400) -> SiteStatus stays "ready" (so user knows website is OK!)
+	mode = "single_reject"
+	bc.InvalidateToken()
+	sr := bc.SubmitChildRT("dup@gmail.com", "1//0gDUP_TEST_REFRESH_TOKEN_000001", "")
+	if sr.OK || sr.SiteStatus == nil || sr.SiteStatus.StatusCode != "ready" {
+		t.Fatalf("expected single reject with site_status=ready, got %+v", sr)
 	}
 }

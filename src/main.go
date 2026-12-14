@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.1"
+const HelperVersion = "1.1.2"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -560,6 +560,32 @@ func main() {
 				"parents":                   ov.Parents,
 				"alerts":                    ov.Alerts,
 				"bykey":                     vault.GetBykeyConfigView(),
+				"bykey_site_status":         bykey.LastSiteStatus(),
+			})
+			return
+
+		case "/api/local/bykey/site-status":
+			if r.Method == http.MethodGet {
+				writeJSON(w, r, http.StatusOK, map[string]any{
+					"ok":          true,
+					"site_status": bykey.LastSiteStatus(),
+				})
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+				return
+			}
+			var body struct {
+				ForceAuth bool `json:"force_auth"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			ss := bykey.DiagnoseSiteStatus(body.ForceAuth)
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":          true,
+				"site_status": ss,
 			})
 			return
 

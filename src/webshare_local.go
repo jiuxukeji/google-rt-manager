@@ -51,7 +51,15 @@ func newLocalOutboundHTTPClient(cliProxy string, timeout time.Duration) *http.Cl
 	}
 	if chain := detectLocalChainProxy(cliProxy); chain != "" {
 		if u, err := url.Parse("http://" + chain); err == nil {
-			tr.Proxy = http.ProxyURL(u)
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if req != nil && req.URL != nil {
+					h := strings.ToLower(req.URL.Hostname())
+					if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+						return nil, nil
+					}
+				}
+				return u, nil
+			}
 		}
 	} else {
 		tr.Proxy = http.ProxyFromEnvironment

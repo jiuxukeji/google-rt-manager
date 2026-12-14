@@ -2176,6 +2176,30 @@ func (v *LocalVault) PopNextFamilyStandbyChild(parentID string) (*FamilyStandbyC
 	return nil, 0, fmt.Errorf("母账号不存在")
 }
 
+// PrependFamilyStandbyChild restores a healthy popped standby child back to the head of the queue
+// when onboarding fails due to a website-side outage/quota/Cloudflare issue (so healthy RTs are never lost!).
+func (v *LocalVault) PrependFamilyStandbyChild(parentID string, item FamilyStandbyChild) (int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.FamilyParents {
+		p := &v.data.FamilyParents[i]
+		if p.ID != parentID {
+			continue
+		}
+		for _, ex := range p.StandbyChildQueue {
+			if ex.RefreshToken == item.RefreshToken {
+				return len(p.StandbyChildQueue), nil
+			}
+		}
+		p.StandbyChildQueue = append([]FamilyStandbyChild{item}, p.StandbyChildQueue...)
+		if err := v.saveLocked(); err != nil {
+			return len(p.StandbyChildQueue), err
+		}
+		return len(p.StandbyChildQueue), nil
+	}
+	return 0, fmt.Errorf("母账号不存在")
+}
+
 func (v *LocalVault) ClearFamilyStandbyQueue(parentID string) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

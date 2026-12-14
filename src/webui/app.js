@@ -32,7 +32,10 @@ async function api(url,opts){
   const r=await fetch(url,Object.assign({credentials:'same-origin'},opts||{}));
   const data=await r.json().catch(()=>({}));
   if(!r.ok){
-    throw new Error(data.error||data.detail||('HTTP '+r.status));
+    const err=new Error(data.error||data.detail||('HTTP '+r.status));
+    err.data=data;
+    err.status=r.status;
+    throw err;
   }
   return data;
 }
@@ -1279,7 +1282,7 @@ function renderPlatformEvents(){
     swap:['自动秒补','valid'],manual_swap:['手动换号','acc'],activate:['自动上线','valid'],
     onboard:['批量入池','standby'],recovered:['冷却回池','valid'],cooldown:['5h 冷却','cooldown'],
     exhausted:['周额度耗尽','exhausted'],disabled:['禁用淘汰','disabled'],kicked:['已踢出家庭组','revoked'],revoked:['封号吊销','revoked'],low_stock:['低库存告警','revoked'],
-    anomaly_auto_replace:['异常自动补号','valid'],high_5h_auto_push:['高5H自动推号','valid'],pre_refresh_auto_onboard:['提前自动上号','valid'],manual_bykey_push:['手动推号','acc'],
+    anomaly_auto_replace:['异常自动补号','valid'],high_5h_auto_push:['高5H自动推号','valid'],pre_refresh_auto_onboard:['提前自动上号','valid'],manual_bykey_push:['手动推号','acc'],bykey_submit_failed:['上号失败/网站异常','revoked'],
   };
   for(const ev of evs.slice(0,50)){
     const row=el('div','ev-row');
@@ -1472,11 +1475,70 @@ async function loadFamilyOverview(){
     $('#kFamPendingVerify').style.color=(d.pending_verify_parents||0)>0?'#fbbf24':'#34d399';
   }
   if(d.bykey)renderBykeyConfig(d.bykey);
+  if(d.bykey_site_status)renderBykeySiteBanner(d.bykey_site_status);
   renderFamilyAlerts(d.alerts||[]);
   renderFamilyParents(d.parents||[]);
 }
 
 let BYKEY_BATCH_OPTS=[];
+let LAST_BYKEY_EXPORT_JSON='';
+
+function renderBykeySiteStatusHTML(ss){
+  if(!ss)return '';
+  const sev=ss.severity||'info';
+  const cls=sev==='ok'?'valid':(sev==='warn'?'cooldown':'revoked');
+  const icon=sev==='ok'?'🟢':(sev==='warn'?'🟡':'🔴');
+  const meta=[];
+  if(ss.http_status)meta.push('HTTP '+ss.http_status);
+  if(ss.latency_ms!=null&&ss.latency_ms>0)meta.push(ss.latency_ms+'ms');
+  if(ss.reachable){
+    meta.push('开放批次: '+(ss.open_batch_count||0));
+    if(ss.quota){
+      meta.push('可建单='+(ss.quota.can_create?'是':'否'));
+      meta.push('共享缺口='+(ss.quota.shared_available||0));
+      if(ss.quota.dedicated_available)meta.push('专属='+(ss.quota.dedicated_available));
+    }
+    if(ss.next_claim_remain_min!=null&&ss.next_claim_remain_min>0){
+      meta.push('下次申领约 '+fmtRemainMin(ss.next_claim_remain_min)+' 后');
+    }
+  }
+  if(ss.checked_at)meta.push('检测于 '+fmtTime(ss.checked_at));
+  const batchLine=(ss.open_batch_names&&ss.open_batch_names.length)
+    ?('<div class="hint mono" style="margin-top:3px">开放批次：'+escHtml(ss.open_batch_names.join(' ｜ '))+'</div>')
+    :'';
+  return '<div class="b '+cls+'" style="display:block;padding:10px 12px;line-height:1.65;text-align:left;white-space:normal">'+
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'+
+      '<b>'+icon+' 当前网站情况：'+escHtml(ss.status_label||ss.status_code||'未知')+'</b>'+
+      '<span class="hint mono">'+escHtml(meta.join(' · '))+'</span>'+
+    '</div>'+
+    '<div style="margin-top:4px">'+escHtml(ss.summary||'')+'</div>'+
+    batchLine+
+    (ss.suggestion?('<div style="margin-top:4px;opacity:.92">💡 <b>建议：</b>'+escHtml(ss.suggestion)+'</div>'):'')+
+  '</div>';
+}
+
+function renderBykeySiteBanner(ss){
+  const box=$('#bkSiteStatusBanner');if(!box)return;
+  if(!ss){box.style.display='none';box.innerHTML='';return;}
+  box.style.display='block';
+  box.innerHTML=renderBykeySiteStatusHTML(ss);
+}
+
+async function checkBykeySiteStatus(){
+  const b=$('#btnBkSiteStatus');if(b){b.disabled=true;b.textContent='检测中…';}
+  try{
+    const d=await jpost('/api/local/bykey/site-status',{force_auth:true});
+    const ss=d.site_status;
+    renderBykeySiteBanner(ss);
+    if(ss){
+      toast('网站情况：'+ss.status_label+' — '+ss.summary,ss.severity==='ok'?'ok':(ss.severity==='warn'?'info':'err'));
+    }
+  }catch(e){
+    if(e.data&&e.data.site_status)renderBykeySiteBanner(e.data.site_status);
+    toast('检测网站状态失败：'+e.message,'err');
+  }
+  if(b){b.disabled=false;b.textContent='🩺 检测网站状态';}
+}
 function renderBykeyConfig(c){
   if(!c)return;
   if($('#bkBaseUrl'))$('#bkBaseUrl').value=c.base_url||'https://agy.bykey.ai';
@@ -1536,6 +1598,7 @@ async function fetchBykeyOptions(){
   const b=$('#btnBkFetchOpts');b.disabled=true;b.textContent='连接拉取中…';
   try{
     const d=await jpost('/api/local/bykey/options',{});
+    if(d.site_status)renderBykeySiteBanner(d.site_status);
     if(!d.ok)throw new Error(d.error||'连接失败');
     BYKEY_BATCH_OPTS=d.batches||[];
     const sel=$('#bkBatchSelect');
@@ -1548,13 +1611,22 @@ async function fetchBykeyOptions(){
     }
     const q=d.quota||{};
     toast('连接成功！拉取到 '+BYKEY_BATCH_OPTS.length+' 个投递批次 · 可建单='+(q.can_create?'是':'否')+' · 共享缺口='+(q.shared_available||0),'ok');
-  }catch(e){toast(e.message,'err');}
+  }catch(e){
+    const ss=e.data&&e.data.site_status;
+    if(ss)renderBykeySiteBanner(ss);
+    toast(e.message+(ss?(' ｜ 当前网站情况：'+ss.status_label):''),'err');
+  }
   b.disabled=false;b.textContent='🔄 连接 & 拉取投递批次';
 }
 
 function openBykeyBatchModal(){
   $('#bkBatchOut').innerHTML='';
   openModal('#bykeyBatchModal');
+}
+
+function copyLastBykeyExportJSON(){
+  if(!LAST_BYKEY_EXPORT_JSON){toast('暂无可复制的批量 JSON','err');return;}
+  copyText(LAST_BYKEY_EXPORT_JSON,'已复制标准批量账号 JSON（可直接粘贴到网页端提交）');
 }
 
 async function runBykeyBatch(dryRun){
@@ -1564,21 +1636,36 @@ async function runBykeyBatch(dryRun){
   const out=$('#bkBatchOut');
   const b=$(dryRun?'#btnBkGenJson':'#btnBkSubmitBatch');
   b.disabled=true;
-  out.innerHTML='<div class="hint">'+(dryRun?'正在用 RT 自动反查邮箱并生成标准批量 JSON…':'正在反查邮箱并调用 Open API 批量提交上号…')+'</div>';
+  out.innerHTML='<div class="hint">'+(dryRun?'正在用 RT 自动反查邮箱并生成标准批量 JSON…':'正在反查邮箱并调用 Open API 批量提交上号（失败时将自动诊断当前网站情况）…')+'</div>';
   try{
     const d=await jpost('/api/local/bykey/submit-batch',{text,default_proxy:defaultProxy,dry_run:dryRun});
+    if(d.site_status)renderBykeySiteBanner(d.site_status);
     if(dryRun){
       const jsonStr=d.export_json||'[]';
+      LAST_BYKEY_EXPORT_JSON=jsonStr;
       out.innerHTML='<div class="b valid" style="display:block;padding:8px;margin-bottom:6px">✓ 已生成 '+d.count+' 条标准批量账号 JSON（无需密码与 2FA）</div>'+
         '<div class="code-box mono" style="max-height:200px;overflow:auto">'+escHtml(jsonStr)+'</div>';
       copyText(jsonStr,'已复制 '+d.count+' 条 agy.bykey.ai 标准批量 JSON');
     }else{
-      out.innerHTML='<div class="b valid" style="display:block;padding:8px">✓ 批量提交成功！批次任务 ID：'+escHtml(d.batch_job_id||'-')+' · 成功 '+d.submitted+' 条 · 失败 '+(d.failed||0)+' 条</div>';
+      out.innerHTML='<div class="b valid" style="display:block;padding:8px;margin-bottom:6px">✓ 批量提交成功！批次任务 ID：'+escHtml(d.batch_job_id||'-')+' · 成功 '+d.submitted+' 条 · 失败 '+(d.failed||0)+' 条</div>'+
+        (d.site_status?renderBykeySiteStatusHTML(d.site_status):'');
       toast('批量提交成功：'+d.submitted+' 条','ok');
     }
   }catch(e){
-    out.innerHTML='<div class="b revoked" style="display:block;padding:8px">✗ '+escHtml(e.message)+'</div>';
-    toast(e.message,'err');
+    const ss=e.data&&e.data.site_status;
+    const fallbackJson=e.data&&e.data.export_json;
+    if(ss)renderBykeySiteBanner(ss);
+    let html='<div class="b revoked" style="display:block;padding:8px;margin-bottom:8px">✗ 上不了号：'+escHtml(e.message)+'</div>';
+    if(ss){
+      html+='<div style="margin-bottom:8px">'+renderBykeySiteStatusHTML(ss)+'</div>';
+    }
+    if(fallbackJson&&fallbackJson!=='[]'){
+      LAST_BYKEY_EXPORT_JSON=fallbackJson;
+      html+='<div class="field" style="margin-bottom:0"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><label style="margin:0">已自动生成标准批量 JSON 备用（可去网页端直接粘贴提交）</label><button class="sm soft" onclick="copyLastBykeyExportJSON()">📋 复制批量 JSON</button></div>'+
+        '<div class="code-box mono" style="max-height:150px;overflow:auto">'+escHtml(fallbackJson)+'</div></div>';
+    }
+    out.innerHTML=html;
+    toast('上不了号：'+e.message+(ss?(' ｜ 网站：'+ss.status_label):''),'err');
   }
   b.disabled=false;
 }
@@ -1623,10 +1710,24 @@ async function clearParentStandbyQueue(){
 async function pushStandbyChildNow(p){
   try{
     const d=await jpost('/api/local/family/standby/push-now',{parent_id:p.id});
+    if(d.site_status)renderBykeySiteBanner(d.site_status);
     if(!d.ok)throw new Error(d.error||'推号失败');
     toast(d.message||('已推子号 '+d.email+' 上线'),'ok');
     await Promise.all([loadFamilyOverview(),loadPlatformState()]);
-  }catch(e){toast(e.message,'err');}
+  }catch(e){
+    const ss=e.data&&e.data.site_status;
+    if(ss)renderBykeySiteBanner(ss);
+    toast('上不了号：'+e.message,'err');
+    if(ss){
+      const restoredNote=e.data&&e.data.restored_rt
+        ?'<div class="b valid" style="display:block;padding:8px;margin-top:8px">✓ 已自动将该健康备用 RT 放回队列头部（未丢失），待网站恢复后可重新推送。</div>'
+        :'';
+      showResultModal('上不了号 · 当前网站情况诊断',
+        '<div class="b revoked" style="display:block;padding:8px;margin-bottom:8px">✗ '+escHtml(e.message)+'</div>'+
+        renderBykeySiteStatusHTML(ss)+restoredNote);
+    }
+    await loadFamilyOverview();
+  }
 }
 
 function renderFamilyAlerts(alerts){
@@ -1652,6 +1753,11 @@ function renderFamilyAlerts(alerts){
       const ba=el('button','sm gold','➕ 新增一次性子号');
       ba.onclick=()=>openFamilyChildModal(al.parent_id,al.parent_email,al.free_slots||5);
       acts.appendChild(ba);
+    }
+    if(al.alert_type==='bykey_site_issue'||al.alert_type==='bykey_submit_failed'){
+      const bs=el('button','sm soft','🩺 复查网站状态');
+      bs.onclick=()=>checkBykeySiteStatus();
+      acts.appendChild(bs);
     }
     const bk=el('button','sm','已读');
     bk.onclick=()=>ackFamilyAlert(al.id);

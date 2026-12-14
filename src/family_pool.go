@@ -616,15 +616,17 @@ func (fm *FamilyManager) checkChildHealth(rt, expectedPaidTier string) AccountHe
 }
 
 type PushStandbyChildResult struct {
-	OK           bool                   `json:"ok"`
-	ParentID     string                 `json:"parent_id"`
-	Email        string                 `json:"email,omitempty"`
-	BykeyPushed  bool                   `json:"bykey_pushed,omitempty"`
-	BykeyJobID   string                 `json:"bykey_job_id,omitempty"`
-	BykeyAcctID  string                 `json:"bykey_account_id,omitempty"`
-	QueueLeft    int                    `json:"queue_left"`
-	Message      string                 `json:"message,omitempty"`
-	Error        string                 `json:"error,omitempty"`
+	OK          bool             `json:"ok"`
+	ParentID    string           `json:"parent_id"`
+	Email       string           `json:"email,omitempty"`
+	BykeyPushed bool             `json:"bykey_pushed,omitempty"`
+	BykeyJobID  string           `json:"bykey_job_id,omitempty"`
+	BykeyAcctID string           `json:"bykey_account_id,omitempty"`
+	QueueLeft   int              `json:"queue_left"`
+	RestoredRT  bool             `json:"restored_rt,omitempty"`
+	SiteStatus  *BykeySiteStatus `json:"site_status,omitempty"`
+	Message     string           `json:"message,omitempty"`
+	Error       string           `json:"error,omitempty"`
 }
 
 // PushNextStandbyChild pops the next healthy standby child RT under parentID, registers it as active
@@ -697,20 +699,63 @@ func (fm *FamilyManager) PushNextStandbyChild(parentID, triggerReason, triggerTa
 
 		var bykeyPushed bool
 		var bykeyJobID, bykeyAcctID, bykeyState string
+		var bykeySiteStatus *BykeySiteStatus
 		if fm.bykey != nil && bykeyCfg.Enabled && parent.AutoOnboardBykey {
 			sres := fm.bykey.SubmitChildRT(em, cand.RefreshToken, "")
+			bykeySiteStatus = sres.SiteStatus
 			if !sres.OK {
-				// Record alert & stop without discarding the user's insight
-				msg := fmt.Sprintf("母号 %s 触发【%s】自动推号至 %s 失败（子号 %s）：%s", parent.Email, triggerReason, bykeyCfg.BaseURL, em, sres.Error)
+				// Diagnose current website situation if SubmitChildRT didn't attach one (e.g. hook or local pre-check)
+				if bykeySiteStatus == nil {
+					diag := fm.bykey.DiagnoseSiteStatus(false)
+					bykeySiteStatus = &diag
+				}
+				restored := false
+				if isWebsiteSideFailure(bykeySiteStatus) {
+					if qNew, rerr := fm.vault.PrependFamilyStandbyChild(parent.ID, *cand); rerr == nil {
+						left = qNew
+						restored = true
+					}
+				}
+				siteLine := formatSiteStatusAlertLine(bykeySiteStatus)
+				msg := fmt.Sprintf("母号 %s 触发【%s】上号失败（子号 %s）：%s", parent.Email, triggerReason, em, sres.Error)
+				if siteLine != "" {
+					msg += "。" + siteLine
+				}
+				if restored {
+					msg += "（已自动保留该健康备用 RT 回队列头部，待网站恢复后重试）"
+				}
+				alertType := "bykey_submit_failed"
+				title := fmt.Sprintf("✗ 上号失败 · %s", parent.Email)
+				if bykeySiteStatus != nil && bykeySiteStatus.StatusCode != "" && bykeySiteStatus.StatusCode != "ready" {
+					alertType = "bykey_site_issue"
+					title = fmt.Sprintf("🌐 上不了号（网站：%s）· %s", bykeySiteStatus.StatusLabel, parent.Email)
+				}
 				fm.vault.AddFamilyAlert(FamilyAlert{
 					ParentID:    parent.ID,
 					ParentEmail: parent.Email,
-					AlertType:   "bykey_submit_failed",
+					AlertType:   alertType,
 					Severity:    "err",
-					Title:       fmt.Sprintf("✗ 自动上号失败 · %s", parent.Email),
+					Title:       title,
 					Message:     msg,
 				})
-				return PushStandbyChildResult{OK: false, ParentID: parent.ID, Email: em, QueueLeft: left, Error: msg}
+				fm.vault.AppendPlatformEvent(PlatformSwapEvent{
+					EventType:   "bykey_submit_failed",
+					NewEmail:    em,
+					Reason:      msg,
+					StandbyLeft: left,
+				})
+				if fm.pm != nil {
+					fm.pm.fireWebhookAsync(alertType, 0, nil, nil, msg, left)
+				}
+				return PushStandbyChildResult{
+					OK:         false,
+					ParentID:   parent.ID,
+					Email:      em,
+					QueueLeft:  left,
+					RestoredRT: restored,
+					SiteStatus: bykeySiteStatus,
+					Error:      msg,
+				}
 			}
 			bykeyPushed = true
 			bykeyJobID = sres.JobID
@@ -782,6 +827,7 @@ func (fm *FamilyManager) PushNextStandbyChild(parentID, triggerReason, triggerTa
 			BykeyJobID:  bykeyJobID,
 			BykeyAcctID: bykeyAcctID,
 			QueueLeft:   left,
+			SiteStatus:  bykeySiteStatus,
 			Message:     msg,
 		}
 	}

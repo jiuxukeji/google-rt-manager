@@ -74,22 +74,43 @@ type BykeyQuotaSummary struct {
 	NextClaimAt        string `json:"next_claim_at,omitempty"`
 }
 
+type BykeySiteStatus struct {
+	CheckedAt          string             `json:"checked_at"`
+	BaseURL            string             `json:"base_url"`
+	StatusCode         string             `json:"status_code"`  // ready|no_quota|no_batches|cloudflare_blocked|auth_failed|rate_limited|maintenance_5xx|unreachable|not_configured|api_error
+	Severity           string             `json:"severity"`     // ok|warn|err
+	StatusLabel        string             `json:"status_label"` // concise Chinese label
+	Summary            string             `json:"summary"`      // clear Chinese diagnosis of current website condition
+	Suggestion         string             `json:"suggestion"`   // actionable guidance for the user
+	Reachable          bool               `json:"reachable"`
+	AuthOK             bool               `json:"auth_ok"`
+	HTTPStatus         int                `json:"http_status,omitempty"`
+	LatencyMs          int64              `json:"latency_ms,omitempty"`
+	OpenBatchCount     int                `json:"open_batch_count"`
+	OpenBatchNames     []string           `json:"open_batch_names,omitempty"`
+	Quota              *BykeyQuotaSummary `json:"quota,omitempty"`
+	NextClaimRemainMin *int               `json:"next_claim_remain_min,omitempty"`
+	RawError           string             `json:"raw_error,omitempty"`
+}
+
 type BykeyOptionsResult struct {
-	OK      bool               `json:"ok"`
-	Quota   BykeyQuotaSummary  `json:"quota"`
-	Batches []BykeyBatchOption `json:"batches"`
-	Error   string             `json:"error,omitempty"`
+	OK         bool               `json:"ok"`
+	Quota      BykeyQuotaSummary  `json:"quota"`
+	Batches    []BykeyBatchOption `json:"batches"`
+	SiteStatus *BykeySiteStatus   `json:"site_status,omitempty"`
+	Error      string             `json:"error,omitempty"`
 }
 
 type BykeySubmitResult struct {
-	OK        bool   `json:"ok"`
-	JobID     string `json:"job_id,omitempty"`
-	AccountID string `json:"account_id,omitempty"`
-	Email     string `json:"email,omitempty"`
-	State     string `json:"state,omitempty"`
-	Message   string `json:"message,omitempty"`
-	ErrorCode string `json:"error_code,omitempty"`
-	Error     string `json:"error,omitempty"`
+	OK         bool             `json:"ok"`
+	JobID      string           `json:"job_id,omitempty"`
+	AccountID  string           `json:"account_id,omitempty"`
+	Email      string           `json:"email,omitempty"`
+	State      string           `json:"state,omitempty"`
+	Message    string           `json:"message,omitempty"`
+	ErrorCode  string           `json:"error_code,omitempty"`
+	SiteStatus *BykeySiteStatus `json:"site_status,omitempty"`
+	Error      string           `json:"error,omitempty"`
 }
 
 type BykeyRemoteStatus struct {
@@ -157,9 +178,319 @@ type BykeyClient struct {
 	tokenExp    time.Time
 	tokenKey    string // baseURL + "|" + username
 
+	siteMu         sync.Mutex
+	lastSiteStatus *BykeySiteStatus
+
 	// Testable hooks for deterministic unit/acceptance testing (nil in production)
-	submitHook func(email, rt, proxyURL string) BykeySubmitResult
-	statusHook func(accountID, email string) BykeyRemoteStatus
+	submitHook   func(email, rt, proxyURL string) BykeySubmitResult
+	statusHook   func(accountID, email string) BykeyRemoteStatus
+	siteDiagHook func() BykeySiteStatus
+}
+
+func (bc *BykeyClient) LastSiteStatus() *BykeySiteStatus {
+	bc.siteMu.Lock()
+	defer bc.siteMu.Unlock()
+	if bc.lastSiteStatus == nil {
+		return nil
+	}
+	cp := *bc.lastSiteStatus
+	return &cp
+}
+
+func (bc *BykeyClient) saveSiteStatus(s BykeySiteStatus) *BykeySiteStatus {
+	if s.CheckedAt == "" {
+		s.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	bc.siteMu.Lock()
+	cp := s
+	bc.lastSiteStatus = &cp
+	bc.siteMu.Unlock()
+	out := cp
+	return &out
+}
+
+func isWebsiteSideFailure(s *BykeySiteStatus) bool {
+	if s == nil {
+		return false
+	}
+	switch s.StatusCode {
+	case "no_quota", "no_batches", "cloudflare_blocked", "auth_failed", "rate_limited", "maintenance_5xx", "unreachable", "not_configured":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatSiteStatusAlertLine(s *BykeySiteStatus) string {
+	if s == nil {
+		return ""
+	}
+	line := fmt.Sprintf("【当前网站情况：%s】%s", s.StatusLabel, s.Summary)
+	if s.Suggestion != "" {
+		line += " ｜ 建议：" + s.Suggestion
+	}
+	return line
+}
+
+func parseFlexibleQuotaSummary(raw []byte) BykeyQuotaSummary {
+	var top map[string]any
+	if json.Unmarshal(raw, &top) != nil {
+		return BykeyQuotaSummary{}
+	}
+	qm, _ := top["quota"].(map[string]any)
+	if qm == nil {
+		return BykeyQuotaSummary{}
+	}
+	getBool := func(keys ...string) bool {
+		for _, k := range keys {
+			if v, ok := qm[k].(bool); ok {
+				return v
+			}
+		}
+		return false
+	}
+	getInt := func(keys ...string) int {
+		for _, k := range keys {
+			if v, ok := qm[k].(float64); ok {
+				return int(v)
+			}
+		}
+		return 0
+	}
+	getStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := qm[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	return BykeyQuotaSummary{
+		CanCreate:          getBool("canCreate", "can_create"),
+		SharedAvailable:    getInt("sharedAvailable", "shared_available"),
+		SharedHeld:         getInt("sharedHeld", "shared_held"),
+		DedicatedAvailable: getInt("dedicatedAvailable", "dedicated_available"),
+		NextClaimAt:        getStr("nextClaimAt", "next_claim_at"),
+	}
+}
+
+type bykeyHTTPMeta struct {
+	StatusCode  int
+	LatencyMs   int64
+	ContentType string
+	RetryAfter  string
+	CFBlocked   bool
+}
+
+func classifyBykeyHTTPError(baseURL string, meta bykeyHTTPMeta, raw []byte, err error, stage string) BykeySiteStatus {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	s := BykeySiteStatus{
+		CheckedAt:  nowStr,
+		BaseURL:    baseURL,
+		HTTPStatus: meta.StatusCode,
+		LatencyMs:  meta.LatencyMs,
+	}
+	rawMsg := extractBykeyErrorMessage(raw)
+	if err != nil {
+		s.RawError = err.Error()
+	} else if rawMsg != "" {
+		s.RawError = rawMsg
+	}
+
+	if meta.CFBlocked || (err != nil && strings.Contains(err.Error(), "Cloudflare")) {
+		s.StatusCode = "cloudflare_blocked"
+		s.Severity = "err"
+		s.Reachable = true
+		s.StatusLabel = "Cloudflare 人机拦截"
+		s.Summary = fmt.Sprintf("目标站点 %s 返回 HTTP 403 Cloudflare 人机验证盾，当前出口无法直调 Open API（延迟 %dms）。", baseURL, meta.LatencyMs)
+		s.Suggestion = "请确认站点 /open/v1/ 已放行，或切换可放行的出口代理；也可直接复制下方已生成的标准批量 JSON 到已过盾的网页端粘贴提交。"
+		return s
+	}
+
+	if err != nil && meta.StatusCode == 0 {
+		low := strings.ToLower(err.Error())
+		reason := "网络连接异常"
+		switch {
+		case strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded"):
+			reason = "请求超时（网站响应过慢、宕机或代理链路卡顿）"
+		case strings.Contains(low, "no such host") || strings.Contains(low, "dns"):
+			reason = "域名 DNS 解析失败（域名可能已更换或本地 DNS 异常）"
+		case strings.Contains(low, "connection refused") || strings.Contains(low, "actively refused") || strings.Contains(low, "reset"):
+			reason = "连接被拒绝或重置（网站服务未启动、端口关闭或代理异常）"
+		case strings.Contains(low, "tls") || strings.Contains(low, "x509") || strings.Contains(low, "certificate"):
+			reason = "HTTPS / TLS 握手失败（证书异常或网络劫持）"
+		}
+		s.StatusCode = "unreachable"
+		s.Severity = "err"
+		s.Reachable = false
+		s.StatusLabel = "网站无法连接"
+		s.Summary = fmt.Sprintf("无法连接 %s（%s，耗时 %dms）。", baseURL, reason, meta.LatencyMs)
+		s.Suggestion = "请检查目标站点是否宕机/换域名，或检查本机代理通道是否正常。"
+		return s
+	}
+
+	s.Reachable = true
+	switch {
+	case meta.StatusCode == http.StatusUnauthorized || meta.StatusCode == http.StatusForbidden:
+		s.StatusCode = "auth_failed"
+		s.Severity = "err"
+		s.AuthOK = false
+		s.StatusLabel = "鉴权失败/无权限"
+		detail := rawMsg
+		if detail == "" {
+			detail = "账号密码无效、Token 过期或已被站点禁用"
+		}
+		s.Summary = fmt.Sprintf("站点 %s 在线（HTTP %d，%dms），但%s失败：%s。", baseURL, meta.StatusCode, meta.LatencyMs, stage, detail)
+		s.Suggestion = "请检查台子登录账号与密码是否正确、账号是否在网页端被封禁/停用，更新后重新点击「保存台子配置」。"
+	case meta.StatusCode == http.StatusTooManyRequests:
+		s.StatusCode = "rate_limited"
+		s.Severity = "warn"
+		s.AuthOK = stage != "登录鉴权"
+		s.StatusLabel = "网站限流 (429)"
+		raHint := ""
+		if meta.RetryAfter != "" {
+			raHint = fmt.Sprintf("，站点要求 %s 秒后重试", meta.RetryAfter)
+		}
+		s.Summary = fmt.Sprintf("站点 %s 在线但触发频率限制（HTTP 429%s，%dms）。%s", baseURL, raHint, meta.LatencyMs, rawMsg)
+		s.Suggestion = "请放缓批量上号/巡检频率，稍等片刻后重试。"
+	case meta.StatusCode >= 500:
+		s.StatusCode = "maintenance_5xx"
+		s.Severity = "err"
+		s.StatusLabel = fmt.Sprintf("网站异常/维护中 (%d)", meta.StatusCode)
+		detail := rawMsg
+		if detail == "" {
+			detail = http.StatusText(meta.StatusCode)
+		}
+		s.Summary = fmt.Sprintf("站点 %s 服务端异常或正在维护（HTTP %d %s，%dms）。", baseURL, meta.StatusCode, detail, meta.LatencyMs)
+		s.Suggestion = "网站后端当前不可用，请稍后点击「检测网站状态」确认恢复后再上号。"
+	default:
+		s.StatusCode = "api_error"
+		s.Severity = "warn"
+		s.AuthOK = stage != "登录鉴权"
+		s.StatusLabel = fmt.Sprintf("接口返回异常 (%d)", meta.StatusCode)
+		s.Summary = fmt.Sprintf("站点 %s 在线但%s返回 HTTP %d（%dms）：%s。", baseURL, stage, meta.StatusCode, meta.LatencyMs, rawMsg)
+		s.Suggestion = "请根据上方错误提示检查批次设置、代理地址或账号状态。"
+	}
+	return s
+}
+
+func extractBykeyErrorMessage(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Detail  string `json:"detail"`
+		Item    struct {
+			Message string `json:"message"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(raw, &m) == nil {
+		for _, cand := range []string{m.Message, m.Item.Message, m.Error, m.Detail} {
+			if s := strings.TrimSpace(cand); s != "" {
+				return truncateStr(s, 180)
+			}
+		}
+	}
+	txt := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(strings.ToLower(txt), "<!doctype") || strings.HasPrefix(strings.ToLower(txt), "<html") {
+		return "服务端返回 HTML 页面而非 JSON（可能处于维护页或网关错误页）"
+	}
+	return truncateStr(txt, 180)
+}
+
+func buildSiteStatusFromOptions(baseURL string, latencyMs int64, batches []BykeyBatchOption, quota BykeyQuotaSummary) BykeySiteStatus {
+	now := time.Now().UTC()
+	names := make([]string, 0, len(batches))
+	for i, b := range batches {
+		if i >= 6 {
+			break
+		}
+		names = append(names, b.Label)
+	}
+	qCopy := quota
+	nextMin := computeResetRemainingMinutes(quota.NextClaimAt, now)
+	s := BykeySiteStatus{
+		CheckedAt:          now.Format(time.RFC3339),
+		BaseURL:            baseURL,
+		Reachable:          true,
+		AuthOK:             true,
+		HTTPStatus:         http.StatusOK,
+		LatencyMs:          latencyMs,
+		OpenBatchCount:     len(batches),
+		OpenBatchNames:     names,
+		Quota:              &qCopy,
+		NextClaimRemainMin: nextMin,
+	}
+
+	if len(batches) == 0 {
+		s.StatusCode = "no_batches"
+		s.Severity = "warn"
+		s.StatusLabel = "暂停收号（无开放批次）"
+		s.Summary = fmt.Sprintf("网站 %s 在线且登录正常（%dms），但当前没有开放支持 RT 上号的投递批次（可能已收满或暂停收号）。", baseURL, latencyMs)
+		s.Suggestion = "请等待网站新开投递批次后再试，或登录网页端查看最新收号公告。"
+		return s
+	}
+
+	if !quota.CanCreate && quota.SharedAvailable <= 0 && quota.DedicatedAvailable <= 0 {
+		s.StatusCode = "no_quota"
+		s.Severity = "warn"
+		s.StatusLabel = "缺口已满 / 等待配额"
+		nextHint := ""
+		if nextMin != nil && *nextMin > 0 {
+			nextHint = fmt.Sprintf("，预计约 %d 分钟后可再次申领", *nextMin)
+		} else if quota.NextClaimAt != "" {
+			nextHint = fmt.Sprintf("（下次申领时间 %s）", quota.NextClaimAt)
+		}
+		s.Summary = fmt.Sprintf("网站 %s 在线（%dms），当前有 %d 个开放批次（%s），但账号可建单配额与共享缺口均为 0（已持有 %d）%s。", baseURL, latencyMs, len(batches), strings.Join(names, "、"), quota.SharedHeld, nextHint)
+		s.Suggestion = "请等待网站释放新共享缺口或冷却结束后再自动上号（若已开启自动申领配额，缺口放出后将自动申领）。"
+		return s
+	}
+
+	s.StatusCode = "ready"
+	s.Severity = "ok"
+	s.StatusLabel = "正常收号中"
+	s.Summary = fmt.Sprintf("网站 %s 正常在线（%dms），开放 %d 个批次（%s），可建单=%v · 共享缺口=%d · 专属配额=%d。", baseURL, latencyMs, len(batches), strings.Join(names, "、"), quota.CanCreate, quota.SharedAvailable, quota.DedicatedAvailable)
+	s.Suggestion = "网站接口与收号配额均正常；若仍提示单号上号失败，请检查该 RT 是否有效、邮箱是否已在站内重复提交、或所填代理是否可用。"
+	return s
+}
+
+// DiagnoseSiteStatus actively probes the configured platform (auth + intake options + quota)
+// and returns a structured, operator-friendly snapshot of the current website situation.
+func (bc *BykeyClient) DiagnoseSiteStatus(forceAuth bool) BykeySiteStatus {
+	if bc.siteDiagHook != nil {
+		return *bc.saveSiteStatus(bc.siteDiagHook())
+	}
+	cfg := bc.vault.GetBykeyConfigSecret()
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = "https://agy.bykey.ai"
+	}
+	if strings.TrimSpace(cfg.Username) == "" || strings.TrimSpace(cfg.Password) == "" {
+		return *bc.saveSiteStatus(BykeySiteStatus{
+			CheckedAt:   time.Now().UTC().Format(time.RFC3339),
+			BaseURL:     base,
+			StatusCode:  "not_configured",
+			Severity:    "warn",
+			StatusLabel: "未配置台子账号",
+			Summary:     fmt.Sprintf("尚未配置 %s 的登录账号与密码，无法自动探测网站收号状态。", base),
+			Suggestion:  "请先在上方填写台子账号与密码并点击「保存台子配置」，然后再检测网站状态或自动上号。",
+		})
+	}
+	opts := bc.fetchIntakeOptionsInternal(forceAuth)
+	if opts.SiteStatus != nil {
+		return *opts.SiteStatus
+	}
+	return *bc.saveSiteStatus(BykeySiteStatus{
+		CheckedAt:   time.Now().UTC().Format(time.RFC3339),
+		BaseURL:     base,
+		StatusCode:  "api_error",
+		Severity:    "err",
+		StatusLabel: "探测异常",
+		Summary:     opts.Error,
+		RawError:    opts.Error,
+	})
 }
 
 func newBykeyClient(vault *LocalVault, cliProxy string) *BykeyClient {
@@ -174,6 +505,9 @@ func (bc *BykeyClient) InvalidateToken() {
 	bc.accessToken = ""
 	bc.tokenExp = time.Time{}
 	bc.mu.Unlock()
+	bc.siteMu.Lock()
+	bc.lastSiteStatus = nil
+	bc.siteMu.Unlock()
 }
 
 func (bc *BykeyClient) buildURL(cfg BykeyPlatformConfig, pathname string) string {
@@ -192,21 +526,23 @@ func (bc *BykeyClient) buildURL(cfg BykeyPlatformConfig, pathname string) string
 	return full
 }
 
-func (bc *BykeyClient) doJSON(method, targetURL, bearer string, bodyObj any) (int, []byte, error) {
+func (bc *BykeyClient) doJSONWithMeta(method, targetURL, bearer string, bodyObj any) (int, []byte, bykeyHTTPMeta, error) {
+	started := time.Now()
+	var meta bykeyHTTPMeta
 	var bodyReader io.Reader
 	if bodyObj != nil {
 		b, err := json.Marshal(bodyObj)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, meta, err
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, targetURL, bodyReader)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, meta, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "google-rt-manager/1.1.0")
+	req.Header.Set("User-Agent", "google-rt-manager/1.1.2")
 	if bodyObj != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -215,42 +551,65 @@ func (bc *BykeyClient) doJSON(method, targetURL, bearer string, bodyObj any) (in
 	}
 	client := newLocalOutboundHTTPClient(bc.cliProxy, 20*time.Second)
 	resp, err := client.Do(req)
+	meta.LatencyMs = time.Since(started).Milliseconds()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, meta, err
 	}
 	defer resp.Body.Close()
+	meta.StatusCode = resp.StatusCode
+	meta.ContentType = resp.Header.Get("Content-Type")
+	meta.RetryAfter = strings.TrimSpace(resp.Header.Get("Retry-After"))
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, nil, meta, err
 	}
 	// Detect HTML Cloudflare challenge responses cleanly without attempting to bypass
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	ct := strings.ToLower(meta.ContentType)
 	if resp.StatusCode == http.StatusForbidden && strings.Contains(ct, "text/html") && (bytes.Contains(raw, []byte("Just a moment")) || bytes.Contains(raw, []byte("Cloudflare")) || bytes.Contains(raw, []byte("请稍候"))) {
-		return resp.StatusCode, raw, fmt.Errorf("目标站点返回 Cloudflare 人机防护拦截（HTTP 403），请确认该域名 /open/v1/ 已放行 API 访问或切换允许直连的出口代理")
+		meta.CFBlocked = true
+		return resp.StatusCode, raw, meta, fmt.Errorf("目标站点返回 Cloudflare 人机防护拦截（HTTP 403），请确认该域名 /open/v1/ 已放行 API 访问或切换允许直连的出口代理")
 	}
-	return resp.StatusCode, raw, nil
+	return resp.StatusCode, raw, meta, nil
 }
 
-func (bc *BykeyClient) GetAccessToken(force bool) (string, BykeyPlatformConfig, error) {
+func (bc *BykeyClient) doJSON(method, targetURL, bearer string, bodyObj any) (int, []byte, error) {
+	st, raw, _, err := bc.doJSONWithMeta(method, targetURL, bearer, bodyObj)
+	return st, raw, err
+}
+
+func (bc *BykeyClient) getAccessTokenWithStatus(force bool) (string, BykeyPlatformConfig, *BykeySiteStatus, error) {
 	cfg := bc.vault.GetBykeyConfigSecret()
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = "https://agy.bykey.ai"
+	}
 	if strings.TrimSpace(cfg.Username) == "" || strings.TrimSpace(cfg.Password) == "" {
-		return "", cfg, fmt.Errorf("请先配置台子（agy.bykey.ai）登录账号与密码")
+		ss := bc.saveSiteStatus(BykeySiteStatus{
+			BaseURL:     base,
+			StatusCode:  "not_configured",
+			Severity:    "warn",
+			StatusLabel: "未配置台子账号",
+			Summary:     fmt.Sprintf("尚未配置 %s 的登录账号与密码。", base),
+			Suggestion:  "请先在上方填写台子账号与密码并保存。",
+		})
+		return "", cfg, ss, fmt.Errorf("请先配置台子（%s）登录账号与密码", base)
 	}
 	key := cfg.BaseURL + "|" + cfg.Username + "|" + cfg.Product
 	bc.mu.Lock()
 	if !force && bc.accessToken != "" && bc.tokenKey == key && time.Now().Before(bc.tokenExp) {
 		tok := bc.accessToken
 		bc.mu.Unlock()
-		return tok, cfg, nil
+		return tok, cfg, nil, nil
 	}
 	bc.mu.Unlock()
 
-	st, raw, err := bc.doJSON(http.MethodPost, bc.buildURL(cfg, "/open/v1/auth/token"), "", map[string]string{
+	st, raw, meta, err := bc.doJSONWithMeta(http.MethodPost, bc.buildURL(cfg, "/open/v1/auth/token"), "", map[string]string{
 		"username": cfg.Username,
 		"password": cfg.Password,
 	})
 	if err != nil {
-		return "", cfg, fmt.Errorf("请求台子鉴权接口失败: %v", err)
+		ss := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, err, "登录鉴权"))
+		return "", cfg, ss, fmt.Errorf("请求台子鉴权接口失败: %v", err)
 	}
 	var resp struct {
 		AccessToken string `json:"access_token"`
@@ -261,17 +620,15 @@ func (bc *BykeyClient) GetAccessToken(force bool) (string, BykeyPlatformConfig, 
 	}
 	_ = json.Unmarshal(raw, &resp)
 	if st < 200 || st >= 300 || resp.AccessToken == "" {
+		ss := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "登录鉴权"))
 		msg := resp.Message
 		if msg == "" {
 			msg = resp.Error
 		}
 		if msg == "" {
-			msg = strings.TrimSpace(string(raw))
-			if len(msg) > 160 {
-				msg = msg[:160]
-			}
+			msg = extractBykeyErrorMessage(raw)
 		}
-		return "", cfg, fmt.Errorf("台子登录换取 Open API Token 失败 (HTTP %d): %s", st, msg)
+		return "", cfg, ss, fmt.Errorf("台子登录换取 Open API Token 失败 (HTTP %d): %s", st, msg)
 	}
 	ttl := resp.ExpiresIn
 	if ttl < 180 {
@@ -282,27 +639,42 @@ func (bc *BykeyClient) GetAccessToken(force bool) (string, BykeyPlatformConfig, 
 	bc.tokenKey = key
 	bc.tokenExp = time.Now().Add(time.Duration(ttl-120) * time.Second)
 	bc.mu.Unlock()
-	return resp.AccessToken, cfg, nil
+	return resp.AccessToken, cfg, nil, nil
+}
+
+func (bc *BykeyClient) GetAccessToken(force bool) (string, BykeyPlatformConfig, error) {
+	tok, cfg, _, err := bc.getAccessTokenWithStatus(force)
+	return tok, cfg, err
 }
 
 func (bc *BykeyClient) FetchIntakeOptions() BykeyOptionsResult {
-	tok, cfg, err := bc.GetAccessToken(false)
+	return bc.fetchIntakeOptionsInternal(false)
+}
+
+func (bc *BykeyClient) fetchIntakeOptionsInternal(forceAuth bool) BykeyOptionsResult {
+	tok, cfg, authSS, err := bc.getAccessTokenWithStatus(forceAuth)
 	if err != nil {
-		return BykeyOptionsResult{OK: false, Error: err.Error()}
+		return BykeyOptionsResult{OK: false, SiteStatus: authSS, Error: err.Error()}
 	}
-	st, raw, err := bc.doJSON(http.MethodGet, bc.buildURL(cfg, "/open/v1/intake/options"), tok, nil)
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = "https://agy.bykey.ai"
+	}
+	st, raw, meta, err := bc.doJSONWithMeta(http.MethodGet, bc.buildURL(cfg, "/open/v1/intake/options"), tok, nil)
 	if st == http.StatusUnauthorized {
-		tok, cfg, err = bc.GetAccessToken(true)
+		tok, cfg, authSS, err = bc.getAccessTokenWithStatus(true)
 		if err != nil {
-			return BykeyOptionsResult{OK: false, Error: err.Error()}
+			return BykeyOptionsResult{OK: false, SiteStatus: authSS, Error: err.Error()}
 		}
-		st, raw, err = bc.doJSON(http.MethodGet, bc.buildURL(cfg, "/open/v1/intake/options"), tok, nil)
+		st, raw, meta, err = bc.doJSONWithMeta(http.MethodGet, bc.buildURL(cfg, "/open/v1/intake/options"), tok, nil)
 	}
 	if err != nil {
-		return BykeyOptionsResult{OK: false, Error: err.Error()}
+		ss := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, err, "查询收号批次"))
+		return BykeyOptionsResult{OK: false, SiteStatus: ss, Error: err.Error()}
 	}
 	if st < 200 || st >= 300 {
-		return BykeyOptionsResult{OK: false, Error: fmt.Sprintf("拉取台子投递批次失败 (HTTP %d): %s", st, truncateStr(string(raw), 180))}
+		ss := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "查询收号批次"))
+		return BykeyOptionsResult{OK: false, SiteStatus: ss, Error: fmt.Sprintf("拉取台子投递批次失败 (HTTP %d): %s", st, extractBykeyErrorMessage(raw))}
 	}
 	var parsed struct {
 		Templates []struct {
@@ -316,11 +688,24 @@ func (bc *BykeyClient) FetchIntakeOptions() BykeyOptionsResult {
 				Name    string `json:"name"`
 			} `json:"batches"`
 		} `json:"templates"`
-		Quota BykeyQuotaSummary `json:"quota"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return BykeyOptionsResult{OK: false, Error: "解析台子批次 JSON 失败: " + err.Error()}
+		ss := bc.saveSiteStatus(BykeySiteStatus{
+			BaseURL:     base,
+			Reachable:   true,
+			AuthOK:      true,
+			HTTPStatus:  st,
+			LatencyMs:   meta.LatencyMs,
+			StatusCode:  "api_error",
+			Severity:    "err",
+			StatusLabel: "返回格式异常",
+			Summary:     fmt.Sprintf("站点 %s 返回的批次数据无法解析（%s）。", base, err.Error()),
+			Suggestion:  "目标站点可能正在升级接口或返回了非 JSON 维护页面。",
+			RawError:    err.Error(),
+		})
+		return BykeyOptionsResult{OK: false, SiteStatus: ss, Error: "解析台子批次 JSON 失败: " + err.Error()}
 	}
+	quota := parseFlexibleQuotaSummary(raw)
 	var opts []BykeyBatchOption
 	for _, t := range parsed.Templates {
 		supportsRT := len(t.CredentialTypes) == 0
@@ -363,10 +748,12 @@ func (bc *BykeyClient) FetchIntakeOptions() BykeyOptionsResult {
 	if opts == nil {
 		opts = []BykeyBatchOption{}
 	}
+	ss := bc.saveSiteStatus(buildSiteStatusFromOptions(base, meta.LatencyMs, opts, quota))
 	return BykeyOptionsResult{
-		OK:      true,
-		Quota:   parsed.Quota,
-		Batches: opts,
+		OK:         true,
+		Quota:      quota,
+		Batches:    opts,
+		SiteStatus: ss,
 	}
 }
 
@@ -410,31 +797,46 @@ func (bc *BykeyClient) SubmitChildRT(email, refreshToken, proxyOverride string) 
 		return BykeySubmitResult{OK: false, Error: "无法从该 RT 自动反查 Google 邮箱（请确认 RT 有效，或在导入时附带 邮箱----1//...）"}
 	}
 
-	tok, cfg, err := bc.GetAccessToken(false)
+	tok, cfg, authSS, err := bc.getAccessTokenWithStatus(false)
 	if err != nil {
-		return BykeySubmitResult{OK: false, Email: em, Error: err.Error()}
+		return BykeySubmitResult{OK: false, Email: em, SiteStatus: authSS, Error: err.Error()}
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = "https://agy.bykey.ai"
 	}
 
 	tplKey := strings.TrimSpace(cfg.TemplateKey)
 	tplRev := cfg.TemplateRevision
 	batchID := strings.TrimSpace(cfg.BatchID)
 
-	// Fetch live options to verify quota or auto-select first valid RT template/batch
+	// Fetch live options to verify site condition, quota, or auto-select first valid RT template/batch
 	opts := bc.FetchIntakeOptions()
-	if opts.OK {
-		if tplKey == "" || batchID == "" {
-			if len(opts.Batches) > 0 {
-				tplKey = opts.Batches[0].TemplateKey
-				tplRev = opts.Batches[0].TemplateRevision
-				batchID = opts.Batches[0].BatchID
-			}
-		}
-		if !opts.Quota.CanCreate && cfg.AutoClaimQuota {
-			_ = bc.ClaimQuota(tok, cfg)
+	siteStatus := opts.SiteStatus
+	if !opts.OK {
+		return BykeySubmitResult{OK: false, Email: em, SiteStatus: siteStatus, Error: opts.Error}
+	}
+	if tplKey == "" || batchID == "" {
+		if len(opts.Batches) > 0 {
+			tplKey = opts.Batches[0].TemplateKey
+			tplRev = opts.Batches[0].TemplateRevision
+			batchID = opts.Batches[0].BatchID
 		}
 	}
 	if tplKey == "" || batchID == "" {
-		return BykeySubmitResult{OK: false, Email: em, Error: "台子当前无可用投递批次（请先在台子配置页点「拉取可用批次」确认站点正在收号）"}
+		return BykeySubmitResult{OK: false, Email: em, SiteStatus: siteStatus, Error: "台子当前无可用投递批次（可能暂停收号或批次已收满）"}
+	}
+	if !opts.Quota.CanCreate && cfg.AutoClaimQuota {
+		if claimErr := bc.ClaimQuota(tok, cfg); claimErr != nil {
+			if siteStatus != nil && siteStatus.StatusCode == "no_quota" {
+				return BykeySubmitResult{OK: false, Email: em, SiteStatus: siteStatus, Error: fmt.Sprintf("台子当前配额/缺口不足，自动申领失败：%v", claimErr)}
+			}
+		} else {
+			// Refresh live quota snapshot after claim succeeded
+			if refreshed := bc.FetchIntakeOptions(); refreshed.SiteStatus != nil {
+				siteStatus = refreshed.SiteStatus
+			}
+		}
 	}
 	if tplRev < 1 {
 		tplRev = 1
@@ -462,9 +864,10 @@ func (bc *BykeyClient) SubmitChildRT(email, refreshToken, proxyOverride string) 
 		payload["randomProxy"] = true
 	}
 
-	st, raw, err := bc.doJSON(http.MethodPost, bc.buildURL(cfg, "/open/v1/intake/jobs"), tok, payload)
+	st, raw, meta, err := bc.doJSONWithMeta(http.MethodPost, bc.buildURL(cfg, "/open/v1/intake/jobs"), tok, payload)
 	if err != nil {
-		return BykeySubmitResult{OK: false, Email: em, Error: "提交上号请求失败: " + err.Error()}
+		errSS := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, err, "提交上号"))
+		return BykeySubmitResult{OK: false, Email: em, SiteStatus: errSS, Error: "提交上号请求失败: " + err.Error()}
 	}
 	var resp struct {
 		Item struct {
@@ -480,18 +883,25 @@ func (bc *BykeyClient) SubmitChildRT(email, refreshToken, proxyOverride string) 
 	}
 	_ = json.Unmarshal(raw, &resp)
 	if st < 200 || st >= 300 {
+		// If HTTP 401/403/429/5xx, update site status directly; otherwise keep live site status (ready / no_quota / etc.)!
+		if st == http.StatusUnauthorized || st == http.StatusForbidden || st == http.StatusTooManyRequests || st >= 500 {
+			siteStatus = bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "提交上号"))
+		} else if siteStatus == nil {
+			siteStatus = bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "提交上号"))
+		}
 		msg := resp.Message
 		if msg == "" {
 			msg = resp.Error
 		}
 		if msg == "" {
-			msg = truncateStr(string(raw), 200)
+			msg = extractBykeyErrorMessage(raw)
 		}
 		return BykeySubmitResult{
-			OK:        false,
-			Email:     em,
-			ErrorCode: resp.Item.ErrorCode,
-			Error:     fmt.Sprintf("台子上号被拒绝 (HTTP %d): %s", st, msg),
+			OK:         false,
+			Email:      em,
+			ErrorCode:  resp.Item.ErrorCode,
+			SiteStatus: siteStatus,
+			Error:      fmt.Sprintf("台子上号被拒绝 (HTTP %d): %s", st, msg),
 		}
 	}
 
@@ -533,21 +943,23 @@ func (bc *BykeyClient) SubmitChildRT(email, refreshToken, proxyOverride string) 
 
 	if state == "failed" || state == "rejected" || state == "cancelled" {
 		return BykeySubmitResult{
-			OK:        false,
-			JobID:     jobID,
-			AccountID: acctID,
-			Email:     em,
-			State:     state,
-			Error:     fmt.Sprintf("台子录入任务 %s: %s", state, msg),
+			OK:         false,
+			JobID:      jobID,
+			AccountID:  acctID,
+			Email:      em,
+			State:      state,
+			SiteStatus: siteStatus,
+			Error:      fmt.Sprintf("台子录入任务 %s: %s", state, msg),
 		}
 	}
 	return BykeySubmitResult{
-		OK:        true,
-		JobID:     jobID,
-		AccountID: acctID,
-		Email:     em,
-		State:     state,
-		Message:   msg,
+		OK:         true,
+		JobID:      jobID,
+		AccountID:  acctID,
+		Email:      em,
+		State:      state,
+		Message:    msg,
+		SiteStatus: siteStatus,
 	}
 }
 
@@ -566,13 +978,14 @@ type BykeyBatchItemStatus struct {
 }
 
 type BykeyBatchSubmitResult struct {
-	OK        bool                   `json:"ok"`
-	BatchJobID string                `json:"batch_job_id,omitempty"`
-	Submitted int                    `json:"submitted"`
-	Failed    int                    `json:"failed"`
-	Items     []BykeyBatchItemStatus `json:"items,omitempty"`
-	ExportJSON string                `json:"export_json,omitempty"`
-	Error     string                 `json:"error,omitempty"`
+	OK         bool                   `json:"ok"`
+	BatchJobID string                 `json:"batch_job_id,omitempty"`
+	Submitted  int                    `json:"submitted"`
+	Failed     int                    `json:"failed"`
+	Items      []BykeyBatchItemStatus `json:"items,omitempty"`
+	ExportJSON string                 `json:"export_json,omitempty"`
+	SiteStatus *BykeySiteStatus       `json:"site_status,omitempty"`
+	Error      string                 `json:"error,omitempty"`
 }
 
 // SubmitBatchChildRTs submits up to 500 accounts via POST /open/v1/intake/batches (批量账号 JSON 提交).
@@ -651,28 +1064,42 @@ func (bc *BykeyClient) SubmitBatchChildRTs(inputs []BykeyBatchItemInput, default
 		return BykeyBatchSubmitResult{OK: okCnt > 0, BatchJobID: randomHexID("batch_", 6), Submitted: okCnt, Failed: failCnt, Items: items, ExportJSON: exportJSON}
 	}
 
-	tok, cfg, err := bc.GetAccessToken(false)
+	tok, cfg, authSS, err := bc.getAccessTokenWithStatus(false)
 	if err != nil {
-		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, Error: err.Error()}
+		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: authSS, Error: err.Error()}
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = "https://agy.bykey.ai"
 	}
 	tplKey := strings.TrimSpace(cfg.TemplateKey)
 	tplRev := cfg.TemplateRevision
 	batchID := strings.TrimSpace(cfg.BatchID)
 	opts := bc.FetchIntakeOptions()
-	if opts.OK {
-		if tplKey == "" || batchID == "" {
-			if len(opts.Batches) > 0 {
-				tplKey = opts.Batches[0].TemplateKey
-				tplRev = opts.Batches[0].TemplateRevision
-				batchID = opts.Batches[0].BatchID
-			}
-		}
-		if !opts.Quota.CanCreate && cfg.AutoClaimQuota {
-			_ = bc.ClaimQuota(tok, cfg)
+	siteStatus := opts.SiteStatus
+	if !opts.OK {
+		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: siteStatus, Error: opts.Error}
+	}
+	if tplKey == "" || batchID == "" {
+		if len(opts.Batches) > 0 {
+			tplKey = opts.Batches[0].TemplateKey
+			tplRev = opts.Batches[0].TemplateRevision
+			batchID = opts.Batches[0].BatchID
 		}
 	}
 	if tplKey == "" || batchID == "" {
-		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, Error: "台子当前无可用投递批次，已为您生成标准批量 JSON（可直接粘贴到网页批量提交框）"}
+		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: siteStatus, Error: "台子当前无可用投递批次，已为您生成标准批量 JSON（可直接粘贴到网页批量提交框）"}
+	}
+	if !opts.Quota.CanCreate && cfg.AutoClaimQuota {
+		if claimErr := bc.ClaimQuota(tok, cfg); claimErr != nil {
+			if siteStatus != nil && siteStatus.StatusCode == "no_quota" {
+				return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: siteStatus, Error: fmt.Sprintf("台子当前缺口/配额已满，自动申领失败：%v（已为您生成标准批量 JSON 备用）", claimErr)}
+			}
+		} else {
+			if refreshed := bc.FetchIntakeOptions(); refreshed.SiteStatus != nil {
+				siteStatus = refreshed.SiteStatus
+			}
+		}
 	}
 	if tplRev < 1 {
 		tplRev = 1
@@ -687,7 +1114,7 @@ func (bc *BykeyClient) SubmitBatchChildRTs(inputs []BykeyBatchItemInput, default
 		}
 	}
 
-	st, raw, err := bc.doJSON(http.MethodPost, bc.buildURL(cfg, "/open/v1/intake/batches"), tok, map[string]any{
+	st, raw, meta, err := bc.doJSONWithMeta(http.MethodPost, bc.buildURL(cfg, "/open/v1/intake/batches"), tok, map[string]any{
 		"requestId":        randomHexID("kpbatch_", 12),
 		"templateKey":      tplKey,
 		"templateRevision": tplRev,
@@ -695,7 +1122,8 @@ func (bc *BykeyClient) SubmitBatchChildRTs(inputs []BykeyBatchItemInput, default
 		"accounts":         normalized,
 	})
 	if err != nil {
-		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, Error: "提交批量账号 JSON 失败: " + err.Error()}
+		errSS := bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, err, "批量提交上号"))
+		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: errSS, Error: "提交批量账号 JSON 失败: " + err.Error()}
 	}
 	var createResp struct {
 		ID      string `json:"id"`
@@ -704,14 +1132,19 @@ func (bc *BykeyClient) SubmitBatchChildRTs(inputs []BykeyBatchItemInput, default
 	}
 	_ = json.Unmarshal(raw, &createResp)
 	if st < 200 || st >= 300 || createResp.ID == "" {
+		if st == http.StatusUnauthorized || st == http.StatusForbidden || st == http.StatusTooManyRequests || st >= 500 {
+			siteStatus = bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "批量提交上号"))
+		} else if siteStatus == nil {
+			siteStatus = bc.saveSiteStatus(classifyBykeyHTTPError(base, meta, raw, nil, "批量提交上号"))
+		}
 		msg := createResp.Message
 		if msg == "" {
 			msg = createResp.Error
 		}
 		if msg == "" {
-			msg = truncateStr(string(raw), 200)
+			msg = extractBykeyErrorMessage(raw)
 		}
-		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, Error: fmt.Sprintf("台子批量上号被拒绝 (HTTP %d): %s", st, msg)}
+		return BykeyBatchSubmitResult{OK: false, ExportJSON: exportJSON, SiteStatus: siteStatus, Error: fmt.Sprintf("台子批量上号被拒绝 (HTTP %d): %s", st, msg)}
 	}
 
 	// Poll batch status briefly (2 x 1.5s)
@@ -753,6 +1186,7 @@ func (bc *BykeyClient) SubmitBatchChildRTs(inputs []BykeyBatchItemInput, default
 		Failed:     len(preErrs),
 		Items:      items,
 		ExportJSON: exportJSON,
+		SiteStatus: siteStatus,
 	}
 }
 
