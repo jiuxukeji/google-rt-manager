@@ -5,6 +5,8 @@ package main
 import (
 	"bufio"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1567,6 +1569,123 @@ func TestParentAssignHideChildrenAndSafeDetach(t *testing.T) {
 		if (a.ID == unnoted1.ID || a.ID == noted1.ID) && a.ParentAccountID != "" {
 			t.Fatalf("demoting parent MUST auto-detach child %s!", a.Email)
 		}
+	}
+}
+
+func TestSupplierAutoListAPIAndSafetyGuards(t *testing.T) {
+	var gotAuth, gotMethod string
+	var gotTokens []string
+	return403 := false
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/accounts/overview":
+			_, _ = w.Write([]byte(`{"accounts":{"total":2,"normal":2,"schedulable":2,"abnormal":0,"disabled":0,"invalid":0},"capacity":{"inflight":0,"limit":40},"rpm":1.5,"tpm":200}`))
+		case "/accounts":
+			_, _ = w.Write([]byte(`{"facets":{"tiers":{"Ultra":2}},"items":[{"id":"ag-remote-999","email":"synced_kid@gmail.com","status":"active","tier_id":"g1-ultra-tier","project_id":"aicode-consumers","upstream_method":"oa2","schedulable":true,"disabled":false}]}`))
+		case "/import/refresh-tokens":
+			if return403 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"管理员已关闭自助添加账号"}`))
+				return
+			}
+			var req struct {
+				RefreshTokens  []string `json:"refresh_tokens"`
+				OnConflict     string   `json:"on_conflict"`
+				UpstreamMethod string   `json:"upstream_method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotTokens = req.RefreshTokens
+			gotMethod = req.UpstreamMethod
+			items := make([]map[string]any, 0, len(req.RefreshTokens))
+			for idx := range req.RefreshTokens {
+				items = append(items, map[string]any{
+					"ref":        fmt.Sprintf("line %d", idx+1),
+					"result":     "created",
+					"account_id": fmt.Sprintf("ag-new-%d", idx+1),
+					"email":      "child_auto@gmail.com",
+					"status":     "active",
+					"tier_id":    "g1-ultra-tier",
+					"project_id": "aicode-consumers",
+					"warnings":   []string{},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total": len(items), "created": len(items), "updated": 0, "skipped": 0, "failed": 0, "items": items,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "vault_sup.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	en, auto := true, true
+	cfgView, err := v.SaveSupplierConfig(ts.URL, "yfp_test_secret_token_12345", &en, &auto, "oa2", "update", true)
+	if err != nil {
+		t.Fatalf("SaveSupplierConfig failed: %v", err)
+	}
+	if !cfgView.Configured || !cfgView.Enabled || !cfgView.AutoListOnChild || strings.Contains(cfgView.APIKeyPreview, "secret_token") {
+		t.Fatalf("unexpected safe supplier config view: %+v", cfgView)
+	}
+
+	parent, _ := v.UpsertAccount(LocalOAuthAccount{Email: "mom_guard@gmail.com", RefreshToken: "1//0g_parent_never_list", AccountRole: "parent"})
+	child, _ := v.UpsertAccount(LocalOAuthAccount{Email: "child_auto@gmail.com", RefreshToken: "1//0g_child_auto_list", AccountRole: "child"})
+	syncedKid, _ := v.UpsertAccount(LocalOAuthAccount{Email: "synced_kid@gmail.com", RefreshToken: "1//0g_synced_kid", AccountRole: "child"})
+
+	sc := newSupplierClient(v, "")
+
+	// 1) Overview & sync existing remote accounts by email
+	ov := sc.CheckOverviewAndSync()
+	if !ov.OK || ov.Schedulable != 2 || ov.SyncedLocalCount != 1 {
+		t.Fatalf("unexpected overview sync: %+v", ov)
+	}
+	gotSynced, _ := v.GetAccount(syncedKid.ID)
+	if gotSynced.SupplierListing == nil || gotSynced.SupplierListing.Status != "listed" || gotSynced.SupplierListing.RemoteAccountID != "ag-remote-999" {
+		t.Fatalf("expected synced_kid marked listed, got %+v", gotSynced.SupplierListing)
+	}
+
+	// 2) Safety guard: parent account MUST NEVER be listed even if passed directly!
+	resParent := sc.ImportAccounts([]string{parent.ID}, true)
+	if resParent.Listed != 0 || resParent.Skipped != 1 {
+		t.Fatalf("SECURITY FAILURE: locked parent MUST be skipped by ImportAccounts, got %+v", resParent)
+	}
+
+	// 3) Auto-list async trigger on child account -> sends Bearer token + oa2 + marks listed!
+	trig, cnt := sc.TriggerAutoListChildrenAsync([]string{child.ID})
+	if !trig || cnt != 1 {
+		t.Fatalf("expected TriggerAutoListChildrenAsync triggered=true count=1, got %v %d", trig, cnt)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := v.GetAccount(child.ID)
+		if cur.SupplierListing != nil && cur.SupplierListing.Status == "listed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	curChild, _ := v.GetAccount(child.ID)
+	if curChild.SupplierListing == nil || curChild.SupplierListing.Status != "listed" || curChild.SupplierListing.RemoteAccountID != "ag-new-1" {
+		t.Fatalf("expected child auto-listed cleanly, got %+v", curChild.SupplierListing)
+	}
+	if gotAuth != "Bearer yfp_test_secret_token_12345" || gotMethod != "oa2" || len(gotTokens) != 1 || gotTokens[0] != "1//0g_child_auto_list" {
+		t.Fatalf("unexpected upstream request: auth=%q method=%q tokens=%v", gotAuth, gotMethod, gotTokens)
+	}
+
+	// 4) HTTP 403 admin-closed gate MUST surface clear Chinese error & status=failed
+	return403 = true
+	res403 := sc.ImportAccounts([]string{child.ID}, true)
+	if res403.Failed != 1 || res403.HTTPStatus != 403 || !strings.Contains(res403.Error, "403") {
+		t.Fatalf("expected clear 403 failure report, got %+v", res403)
+	}
+	curChild403, _ := v.GetAccount(child.ID)
+	if curChild403.SupplierListing == nil || curChild403.SupplierListing.Status != "failed" || !strings.Contains(curChild403.SupplierListing.LastError, "403") {
+		t.Fatalf("expected child marked failed on 403, got %+v", curChild403.SupplierListing)
 	}
 }
 

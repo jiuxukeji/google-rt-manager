@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-var HelperVersion = "1.3.3"
+var HelperVersion = "1.4.0"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -381,6 +381,8 @@ func main() {
 	mgr := newSessionManager(timeout, *proxy, *devMode, vault, *maxWindows)
 	pm := newPlatformManager(vault, *proxy)
 	bykey := newBykeyClient(vault, *proxy)
+	supplier := newSupplierClient(vault, *proxy)
+	mgr.SetSupplierClient(supplier)
 	fm := newFamilyManager(vault, pm, bykey, *proxy)
 	pm.Start()
 	var desktopWinPtr atomic.Pointer[DesktopAppWindow]
@@ -540,6 +542,7 @@ func main() {
 				"proxy":          vault.GetProxyConfigView(),
 				"oauth_client":   vault.GetOAuthClientView(),
 				"bykey":          vault.GetBykeyConfigView(),
+				"supplier":       vault.GetSupplierConfigView(),
 				"platform_stats": pm.buildPoolStats(),
 				"family_summary": map[string]any{
 					"total_parents":          famOv.TotalParents,
@@ -644,6 +647,76 @@ func main() {
 				return
 			}
 			writeJSON(w, r, http.StatusOK, rep)
+			return
+
+		case "/api/local/supplier/config":
+			if r.Method == http.MethodGet {
+				writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "config": vault.GetSupplierConfigView()})
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+				return
+			}
+			var body struct {
+				BaseURL         string `json:"base_url"`
+				APIKey          string `json:"api_key"`
+				Enabled         *bool  `json:"enabled"`
+				AutoListOnChild *bool  `json:"auto_list_on_child"`
+				UpstreamMethod  string `json:"upstream_method"`
+				OnConflict      string `json:"on_conflict"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			cfgView, sErr := vault.SaveSupplierConfig(body.BaseURL, body.APIKey, body.Enabled, body.AutoListOnChild, body.UpstreamMethod, body.OnConflict, *devMode)
+			if sErr != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": sErr.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "config": cfgView})
+			return
+
+		case "/api/local/supplier/overview":
+			if r.Method != http.MethodPost && r.Method != http.MethodGet {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+				return
+			}
+			ov := supplier.CheckOverviewAndSync()
+			st := http.StatusOK
+			if !ov.OK {
+				st = http.StatusBadGateway
+			}
+			writeJSON(w, r, st, ov)
+			return
+
+		case "/api/local/supplier/list-pending":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				Force bool `json:"force"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			var ids []string
+			for _, a := range vault.ListAccounts(false) {
+				if a.AccountRole != "child" || a.Locked {
+					continue
+				}
+				if !body.Force && a.SupplierListing != nil && a.SupplierListing.Status == "listed" {
+					continue
+				}
+				ids = append(ids, a.ID)
+			}
+			res := supplier.ImportAccounts(ids, body.Force)
+			st := http.StatusOK
+			if !res.OK && res.Listed == 0 && res.Error != "" {
+				st = http.StatusBadGateway
+			}
+			writeJSON(w, r, st, res)
 			return
 
 		case "/api/local/bykey/site-status":
@@ -1878,7 +1951,16 @@ func main() {
 						writeJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在"})
 						return
 					}
-					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "account": updated})
+					autoListing, listCnt := false, 0
+					if updated.AccountRole == "child" && !updated.Locked {
+						autoListing, listCnt = supplier.TriggerAutoListChildrenAsync([]string{updated.ID})
+					}
+					writeJSON(w, r, http.StatusOK, map[string]any{
+						"ok":            true,
+						"account":       updated,
+						"auto_listing":  autoListing,
+						"listing_count": listCnt,
+					})
 					return
 
 				case "assign-children":
@@ -1898,12 +1980,34 @@ func main() {
 						})
 						return
 					}
+					assignedIDs := make([]string, 0, len(assigned))
+					for _, x := range assigned {
+						assignedIDs = append(assignedIDs, x.ID)
+					}
+					autoListing, listCnt := supplier.TriggerAutoListChildrenAsync(assignedIDs)
 					writeJSON(w, r, http.StatusOK, map[string]any{
-						"ok":       true,
-						"assigned": assigned,
-						"count":    len(assigned),
-						"skipped":  skipped,
+						"ok":            true,
+						"assigned":      assigned,
+						"count":         len(assigned),
+						"skipped":       skipped,
+						"auto_listing":  autoListing,
+						"listing_count": listCnt,
 					})
+					return
+
+				case "supplier-list":
+					var body struct {
+						Force bool `json:"force"`
+					}
+					if !readJSON(w, r, &body) {
+						return
+					}
+					res := supplier.ImportAccounts([]string{id}, true)
+					st := http.StatusOK
+					if !res.OK && res.Listed == 0 && res.Error != "" {
+						st = http.StatusBadGateway
+					}
+					writeJSON(w, r, st, res)
 					return
 
 				case "detach-parent":

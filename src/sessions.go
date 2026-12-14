@@ -267,8 +267,15 @@ type SessionManager struct {
 	defaultProxy  string
 	devMode       bool
 	vault         *LocalVault
+	supplier      *SupplierClient
 	maxConcurrent int
 	nextSlot      int
+}
+
+func (m *SessionManager) SetSupplierClient(sc *SupplierClient) {
+	m.mu.Lock()
+	m.supplier = sc
+	m.mu.Unlock()
 }
 
 func newSessionManager(timeout time.Duration, defaultProxy string, devMode bool, vault *LocalVault, maxConcurrent int) *SessionManager {
@@ -1057,6 +1064,9 @@ func (m *SessionManager) SetSessionRole(sessionID, rawRole string, confirmUnlock
 	if savedID != "" && m.vault != nil {
 		if _, _, err := m.vault.SetAccountRole(savedID, role, confirmUnlock); err != nil {
 			return nil, err
+		}
+		if role == "child" && m.supplier != nil {
+			m.supplier.TriggerAutoListChildrenAsync([]string{savedID})
 		}
 	}
 
@@ -2951,6 +2961,16 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 	if syncRole != "" {
 		_, _, _ = m.vault.SetAccountRole(acct.ID, syncRole, false)
 	}
+	finalRole := acct.AccountRole
+	if syncRole != "" {
+		finalRole = syncRole
+	}
+	autoListedNote := ""
+	if finalRole == "child" && m.supplier != nil {
+		if triggered, _ := m.supplier.TriggerAutoListChildrenAsync([]string{acct.ID}); triggered {
+			autoListedNote = " · 🚀 已自动触发上架跑付平台"
+		}
+	}
 
 	if p.ProxyIP != "" {
 		m.vault.BindProxyIPToAccount(p.ProxyIP, p.SessionID, acct.ID, acct.Email)
@@ -2959,7 +2979,7 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 	if p.VerifyMode == "skip" {
 		m.mu.Lock()
 		if cur, ok := m.sessions[p.SessionID]; ok {
-			cur.ResultText = fmt.Sprintf("✓ %s · RT/AT 已秒入本地加密库（跳过验模型）", acct.Email)
+			cur.ResultText = fmt.Sprintf("✓ %s · RT/AT 已秒入本地加密库（跳过验模型）%s", acct.Email, autoListedNote)
 			cur.StepHint = cur.ResultText
 		}
 		m.mu.Unlock()

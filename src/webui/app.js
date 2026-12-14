@@ -762,7 +762,13 @@ async function loadLocalDashboard(){
   }
   if(STATE.proxy)renderProxySummary(STATE.proxy);
   if(d.oauth_client)renderOAuthClientStatus(d.oauth_client);
+  STATE.supplier=d.supplier||null;
+  renderSupplierBar(STATE.supplier);
   renderAccounts();
+  if(STATE.accounts.some(x=>x.supplier_listing&&x.supplier_listing.status==='listing')){
+    clearTimeout(window.__supPollTmr);
+    window.__supPollTmr=setTimeout(()=>loadLocalDashboard(),2500);
+  }
 }
 
 function renderOAuthClientStatus(oc){
@@ -908,8 +914,23 @@ function renderAccounts(){
       const noteHtml=a.note
         ?'<span class="hint" style="cursor:pointer;text-decoration:underline dotted" data-edit-note="1" title="点击修改备注">📝 '+escHtml(a.note)+'</span>'
         :'<span class="hint" style="cursor:pointer;opacity:.65" data-edit-note="1" title="点击添加备注">未备注</span>';
+      let supBadgeHtml='';
+      if(!isParent&&(a.account_role==='child'||a.supplier_listing)){
+        const sl=a.supplier_listing;
+        if(sl&&sl.status==='listed'){
+          const tip='已上架至 '+(sl.platform||'web.agentdata.vip')+(sl.remote_account_id?' · ID: '+sl.remote_account_id:'')+(sl.remote_tier_id?' · 档位: '+sl.remote_tier_id:'')+(sl.remote_status?' · 状态: '+sl.remote_status:'')+(sl.warnings&&sl.warnings.length?' · 提示: '+sl.warnings.join('; '):'');
+          supBadgeHtml='<span class="b valid" title="'+escHtml(tip)+'">🚀 已上架'+(sl.remote_tier_id?(' · '+escHtml(sl.remote_tier_id.replace('g1-','').replace('-tier',''))):'')+'</span>';
+        }else if(sl&&sl.status==='listing'){
+          supBadgeHtml='<span class="b cooldown">⏳ 自动上架中…</span>';
+        }else if(sl&&sl.status==='failed'){
+          supBadgeHtml='<span class="b revoked" title="'+escHtml(sl.last_error||'上架失败')+'">⚠ 上架失败</span>';
+        }else if(a.account_role==='child'){
+          supBadgeHtml='<span class="b" style="opacity:.65">未上架</span>';
+        }
+      }
       tdEm.innerHTML='<div>'+branchHtml+escHtml(a.email)+'</div><div class="actions" style="margin-top:3px">'+
         roleBadges+
+        supBadgeHtml+
         parentRefHtml+
         '<span class="b '+(a.tier_tag?'valid':'')+'" style="cursor:pointer" data-edit-tier="1">'+escHtml(a.tier_tag||'未标档位')+'</span>'+
         noteHtml+'</div>';
@@ -1001,8 +1022,16 @@ function renderAccounts(){
         ops.appendChild(mk('➕ 拉入子号',()=>openAssignChildModal(a),'gold','从还没备注的未分配账号中挑选设为子账号并收纳隐藏到该母号下方'));
         ops.appendChild(mk('🔒 转子号',()=>changeAccountRole(a,'child'),'soft'));
       }else if(a.parent_account_id){
+        const sl=a.supplier_listing;
+        const supLbl=(sl&&sl.status==='failed')?'🔄 重试上架':((sl&&sl.status==='listed')?'🔄 同步上架':'🚀 上架');
+        ops.appendChild(mk(supLbl,()=>listSingleAccountToSupplier(a),(sl&&sl.status==='failed')?'gold':'soft','调用跑付平台 API 上架/刷新该子账号'));
         ops.appendChild(mk('📤 移出',()=>detachChildFromParent(a),'soft','从母账号下方移出，重新显示回主账号列表'));
       }else{
+        if(a.account_role==='child'){
+          const sl=a.supplier_listing;
+          const supLbl=(sl&&sl.status==='failed')?'🔄 重试上架':((sl&&sl.status==='listed')?'🔄 同步上架':'🚀 上架');
+          ops.appendChild(mk(supLbl,()=>listSingleAccountToSupplier(a),(sl&&sl.status==='failed')?'gold':'soft','调用跑付平台 API 上架/刷新该子账号'));
+        }
         ops.appendChild(mk('👑 设母号',()=>changeAccountRole(a,'parent'),'gold'));
         if(a.account_role!=='child'){
           ops.appendChild(mk('🧩 设子号',()=>changeAccountRole(a,'child'),'soft'));
@@ -1135,7 +1164,8 @@ async function submitAssignChildrenToParent(){
     const d=await jpost('/api/local/accounts/'+pid+'/assign-children',{child_ids:ids,only_unnoted:onlyUnnoted});
     if(!d.ok)throw new Error(d.error||'拉入失败');
     closeModal('#assignChildModal');
-    toast('✓ 已将 '+(d.count||ids.length)+' 个账号设为子账号并收纳隐藏到该母账号下！','ok');
+    const autoTxt=d.auto_listing?(' · 🚀 已触发自动上架 '+d.listing_count+' 个子号到跑付平台！'):'';
+    toast('✓ 已将 '+(d.count||ids.length)+' 个账号设为子账号并收纳隐藏到该母账号下'+autoTxt,'ok');
     await loadLocalDashboard();
   }catch(e){
     toast(e.message,'err');
@@ -1388,8 +1418,123 @@ async function changeAccountRole(a,targetRole){
     });
     return;
   }
-  await jpost('/api/local/accounts/'+a.id+'/role',{account_role:targetRole,confirm_unlock:false});
-  toast(targetRole==='parent'?'已将 '+a.email+' 设为「👑 母账号」并自动锁定防误删！':'已将 '+a.email+' 设为「🧩 子账号」','ok');
+  const r=await jpost('/api/local/accounts/'+a.id+'/role',{account_role:targetRole,confirm_unlock:false});
+  const autoTxt=(targetRole==='child'&&r&&r.auto_listing)?' · 🚀 已自动触发上架跑付平台！':'';
+  toast(targetRole==='parent'?'已将 '+a.email+' 设为「👑 母账号」并自动锁定防误删！':'已将 '+a.email+' 设为「🧩 子账号」'+autoTxt,'ok');
+  await loadLocalDashboard();
+}
+
+function renderSupplierBar(cfg){
+  const pill=$('#supStatusPill');
+  const hint=$('#supDetailHint');
+  if(!pill||!hint)return;
+  if(!cfg||!cfg.configured){
+    pill.className='b';pill.textContent='未配置 API Key';
+    hint.textContent='点击右侧「⚙ 配置跑付 API」填入令牌后，设置子账号将自动上架';
+    return;
+  }
+  const host=(cfg.base_url||'web.agentdata.vip').replace(/^https?:\/\//i,'').split('/')[0];
+  if(cfg.enabled&&cfg.auto_list_on_child){
+    pill.className='b valid';pill.textContent='🟢 自动上架已开启 · '+(cfg.upstream_method||'oa2');
+    hint.textContent='已对接 '+host+'（Key: '+(cfg.api_key_preview||'已加密')+'）· 设子号/拉入子号/登录选子号将自动秒上架';
+  }else if(cfg.enabled){
+    pill.className='b cooldown';pill.textContent='🟡 已对接（仅手动上架）';
+    hint.textContent='已对接 '+host+'，可点子号行「🚀 上架」或「一键补架」';
+  }else{
+    pill.className='b';pill.textContent='⚪ 自动上架已关闭';
+    hint.textContent='已保存 '+host+' 令牌，在「配置跑付 API」中勾选启用即可自动上架';
+  }
+}
+
+function openSupplierModal(){
+  const cfg=STATE.supplier||{};
+  if($('#supBaseUrl'))$('#supBaseUrl').value=cfg.base_url||'https://web.agentdata.vip/api/supplier';
+  if($('#supApiKey'))$('#supApiKey').value='';
+  if($('#supKeyPreview'))$('#supKeyPreview').textContent=cfg.api_key_preview?('已存: '+cfg.api_key_preview):'未配置';
+  if($('#supUpstream'))$('#supUpstream').value=cfg.upstream_method||'oa2';
+  if($('#supEnabled'))$('#supEnabled').checked=(cfg.configured?Boolean(cfg.enabled):true);
+  if($('#supAutoOnChild'))$('#supAutoOnChild').checked=(cfg.configured?Boolean(cfg.auto_list_on_child):true);
+  if($('#supOverviewBox'))$('#supOverviewBox').style.display='none';
+  openModal('#supplierModal');
+}
+
+async function saveSupplierConfigUI(){
+  const base_url=($('#supBaseUrl')?.value||'').trim();
+  const api_key=($('#supApiKey')?.value||'').trim();
+  const upstream_method=$('#supUpstream')?.value||'oa2';
+  const enabled=$('#supEnabled')?$('#supEnabled').checked:true;
+  const auto_list_on_child=$('#supAutoOnChild')?$('#supAutoOnChild').checked:true;
+  const b=$('#btnSupSave');
+  if(b){b.disabled=true;b.textContent='保存中…';}
+  try{
+    const d=await jpost('/api/local/supplier/config',{base_url,api_key,upstream_method,enabled,auto_list_on_child,on_conflict:'update'});
+    if(!d.ok)throw new Error(d.error||'保存失败');
+    STATE.supplier=d.config;
+    renderSupplierBar(d.config);
+    if($('#supApiKey'))$('#supApiKey').value='';
+    if($('#supKeyPreview'))$('#supKeyPreview').textContent=d.config?.api_key_preview?('已存: '+d.config.api_key_preview):'未配置';
+    toast('✓ 跑付平台 API 配置已 DPAPI 加密保存并生效！','ok');
+    closeModal('#supplierModal');
+  }catch(e){toast(e.message,'err');}
+  if(b){b.disabled=false;b.textContent='💾 保存并生效';}
+}
+
+async function syncSupplierOverviewUI(fromBar){
+  const btn=$(fromBar?'#btnSupSyncBar':'#btnSupTestConn');
+  const box=$('#supOverviewBox');
+  const oldTxt=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='连接同步中…';}
+  try{
+    const d=await jpost('/api/local/supplier/overview',{});
+    if(!d.ok)throw new Error(d.error||'连接失败');
+    toast(d.message||'✓ 跑付平台连通并同步成功','ok');
+    if(box){
+      const tierStr=d.tiers?Object.entries(d.tiers).map(([k,v])=>k+':'+v).join(' · '):'-';
+      box.style.display='block';
+      box.textContent=(d.message||'')+'\n'+
+        '平台实时概况：总计 '+d.total+' · 正常 '+d.normal+' · 可调度 '+d.schedulable+' · 异常 '+d.abnormal+' · 停用 '+d.disabled+' · 失效 '+d.invalid+'\n'+
+        '并发容量：'+d.inflight+' / '+d.capacity_limit+' · RPM '+d.rpm+' · TPM '+d.tpm+' · 档位分布：'+tierStr;
+    }
+    await loadLocalDashboard();
+  }catch(e){
+    toast(e.message,'err');
+    if(box){box.style.display='block';box.textContent='✗ '+e.message;}
+  }
+  if(btn){btn.disabled=false;btn.textContent=oldTxt;}
+}
+
+async function listSingleAccountToSupplier(a){
+  toast('正在调用跑付平台 API 上架 '+a.email+' …');
+  try{
+    const d=await jpost('/api/local/accounts/'+a.id+'/supplier-list',{force:true});
+    const item=(d.items&&d.items[0])||null;
+    if(d.listed>0){
+      const warn=(item&&item.warnings&&item.warnings.length)?('（提示：'+item.warnings.join('；')+'）'):'';
+      toast('✓ '+a.email+' 已成功上架到跑付平台'+(item&&item.remote_account_id?' ('+item.remote_account_id+')':'')+warn,'ok');
+    }else{
+      throw new Error((item&&item.error)||d.error||d.message||'上架失败');
+    }
+  }catch(e){
+    toast(a.email+' 上架失败：'+e.message,'err');
+  }
+  await loadLocalDashboard();
+}
+
+async function listPendingSupplierChildren(){
+  const btn=$('#btnSupListPending');
+  if(btn){btn.disabled=true;btn.textContent='批量上架中…';}
+  try{
+    const d=await jpost('/api/local/supplier/list-pending',{force:false});
+    if(d.listed>0&&d.failed===0){
+      toast(d.message||('✓ 批量上架成功 '+d.listed+' 个子账号'),'ok');
+    }else if(d.listed===0&&d.failed===0){
+      toast(d.message||'当前没有未上架的子账号','info');
+    }else{
+      const firstErr=(d.items||[]).find(x=>x.error)?.error||d.error||d.message||'部分或全部上架失败';
+      toast('上架结果：成功 '+(d.listed||0)+' · 失败 '+(d.failed||0)+'（'+firstErr+'）',d.listed>0?'info':'err');
+    }
+  }catch(e){toast('批量上架失败：'+e.message,'err');}
+  if(btn){btn.disabled=false;btn.textContent='🚀 一键补架未上架子号';}
   await loadLocalDashboard();
 }
 

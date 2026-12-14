@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.3 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.4.0 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.3.3 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.4.0 · ∞ 无限制</span>
           <button class="soft sm" id="btnCheckUpdate" onclick="openUpdateModal()" title="检查在线新版并一键原地更新（100% 保留本地账号、锁定母号与配置）">⬆ 检查更新</button>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
@@ -575,6 +575,22 @@
             </div>
           </div>
 
+          <!-- Supplier Auto-Listing Quick Status Bar (web.agentdata.vip /api/supplier) -->
+          <div class="card" style="margin-bottom:10px;padding:10px 14px;border-color:rgba(16,185,129,.35);background:linear-gradient(90deg,rgba(16,185,129,.07),rgba(14,165,233,.04))">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span style="font-weight:700;font-size:12.5px;color:#e2e8f0">🚀 跑付平台子账号自动上架</span>
+                <span class="b" id="supStatusPill">未配置</span>
+                <span class="hint mono" id="supDetailHint">设置子账号 / 母号拉入子号 / 登录选子号 → 自动调 API 上架</span>
+              </div>
+              <div class="actions">
+                <button class="sm soft" id="btnSupSyncBar" onclick="syncSupplierOverviewUI(true)">🔄 同步平台状态</button>
+                <button class="sm gold" id="btnSupListPending" onclick="listPendingSupplierChildren()">🚀 一键补架未上架子号</button>
+                <button class="sm primary" onclick="openSupplierModal()">⚙ 配置跑付 API</button>
+              </div>
+            </div>
+          </div>
+
           <div class="toolbar">
             <div class="actions" style="flex:1;min-width:260px">
               <div class="search-wrap">
@@ -799,7 +815,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.3.3 MIT Open Source</span>
+      <span class="sb-item mono">v1.4.0 MIT Open Source</span>
     </div>
   </footer>
 </div>
@@ -950,6 +966,52 @@
       <div class="actions" style="justify-content:flex-end;margin-top:10px">
         <button class="sm" onclick="$('#bkImportText').value='';$('#bkMergeOut').innerHTML=''">清空</button>
         <button class="gold" id="btnBkMerge" onclick="runVaultMergeImport()">🔄 执行增量合并更新</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Supplier Auto-Listing API Config Modal (web.agentdata.vip) -->
+<div class="overlay" id="supplierModal">
+  <div class="modal result-modal" style="max-width:580px">
+    <div class="card-hd">
+      <h2>🚀 跑付平台 API 自动上架配置（web.agentdata.vip）</h2>
+      <button class="sm" onclick="closeModal('#supplierModal')">关闭</button>
+    </div>
+    <div class="hint" style="margin-bottom:10px;color:#7dd3fc;line-height:1.6">
+      开启后，只要把任意账号<b>设为子账号</b>、<b>母账号拉入隐藏子号</b>，或在<b>登录提取 RT 时选子账号</b>，系统将自动调用 <code>POST /api/supplier/import/refresh-tokens</code> 完成上架（已锁定的母账号绝不自动上架）。
+    </div>
+    <div class="field">
+      <label for="supBaseUrl">跑付平台 API Base URL</label>
+      <input id="supBaseUrl" class="mono" autocomplete="off" value="https://web.agentdata.vip/api/supplier" placeholder="https://web.agentdata.vip/api/supplier">
+    </div>
+    <div class="fgrid" style="margin-bottom:8px">
+      <div class="field" style="margin-bottom:0">
+        <label for="supApiKey">供应商 API Key（DPAPI 加密保存，留空不修改）<span class="subtag mono" id="supKeyPreview">未配置</span></label>
+        <input id="supApiKey" type="password" class="mono" autocomplete="new-password" placeholder="粘贴 yfp_... 令牌">
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="supUpstream">Antigravity 上游接入方式（upstream_method）</label>
+        <select id="supUpstream">
+          <option value="oa2">oa2（官方默认 · 自动入库前校验 + 独立代理）</option>
+          <option value="oa1">oa1（基础模式）</option>
+        </select>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:10px 0">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;color:#34d399;font-weight:600">
+        <input type="checkbox" id="supEnabled" checked style="width:auto;margin:0"> 启用跑付平台 API 对接
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;color:#fde68a;font-weight:600">
+        <input type="checkbox" id="supAutoOnChild" checked style="width:auto;margin:0"> 设置子账号后自动立刻上架（免人工操作）
+      </label>
+    </div>
+    <div id="supOverviewBox" class="code-box" style="display:none;white-space:pre-wrap;margin-bottom:10px"></div>
+    <div class="actions" style="justify-content:space-between;margin-top:10px">
+      <button class="sm soft" id="btnSupTestConn" onclick="syncSupplierOverviewUI(false)">🩺 测试连接 & 同步已上架状态</button>
+      <div class="actions">
+        <button class="sm" onclick="closeModal('#supplierModal')">取消</button>
+        <button class="gold" id="btnSupSave" onclick="saveSupplierConfigUI()">💾 保存并生效</button>
       </div>
     </div>
   </div>

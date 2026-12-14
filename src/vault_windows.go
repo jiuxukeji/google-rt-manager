@@ -56,6 +56,7 @@ type LocalOAuthAccount struct {
 	LastError          string                   `json:"last_error,omitempty"`
 	CreatedAt          string                   `json:"created_at"`
 	LastHealth         *AccountHealthSnapshot   `json:"last_health,omitempty"`
+	SupplierListing    *AccountSupplierListing  `json:"supplier_listing,omitempty"`
 	ModelVerifications []LocalModelVerification `json:"model_verifications,omitempty"`
 }
 
@@ -84,6 +85,7 @@ type LocalAccountView struct {
 	LastError         string                  `json:"last_error,omitempty"`
 	CreatedAt         string                  `json:"created_at"`
 	LastHealth        *AccountHealthSnapshot  `json:"last_health,omitempty"`
+	SupplierListing   *AccountSupplierListing `json:"supplier_listing,omitempty"`
 	LastVerification  *LocalModelVerification `json:"last_verification,omitempty"`
 	VerificationCount int                     `json:"verification_count,omitempty"`
 }
@@ -314,9 +316,10 @@ type localVaultPayload struct {
 	Accounts          []LocalOAuthAccount   `json:"accounts"`
 	ProxyConfig       LocalProxyConfig      `json:"proxy_config"`
 	UsedProxyIPs      []UsedProxyIPRecord   `json:"used_proxy_ips"`
-	PlatformConfig    PlatformConfig        `json:"platform_config"`
-	BykeyConfig       BykeyPlatformConfig   `json:"bykey_config"`
-	PlatformPool      []PlatformPoolAccount `json:"platform_pool,omitempty"`
+	PlatformConfig    PlatformConfig         `json:"platform_config"`
+	BykeyConfig       BykeyPlatformConfig    `json:"bykey_config"`
+	SupplierConfig    SupplierAutoListConfig `json:"supplier_config"`
+	PlatformPool      []PlatformPoolAccount  `json:"platform_pool,omitempty"`
 	PlatformEvents    []PlatformSwapEvent   `json:"platform_events,omitempty"`
 	FamilyParents     []FamilyParentAccount `json:"family_parents,omitempty"`
 	FamilyAlerts      []FamilyAlert         `json:"family_alerts,omitempty"`
@@ -442,6 +445,7 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 			},
 			PlatformConfig: defaultPlatformConfig(),
 			BykeyConfig:    defaultBykeyConfig(),
+			SupplierConfig: defaultSupplierConfig(),
 		},
 	}
 	loadedOK := false
@@ -478,6 +482,11 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 					loaded.BykeyConfig = defaultBykeyConfig()
 				} else {
 					normalizeBykeyConfig(&loaded.BykeyConfig)
+				}
+				if loaded.SupplierConfig.BaseURL == "" {
+					loaded.SupplierConfig = defaultSupplierConfig()
+				} else {
+					normalizeSupplierConfig(&loaded.SupplierConfig)
 				}
 				v.data = loaded
 				loadedOK = true
@@ -526,6 +535,11 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 							recovered.BykeyConfig = defaultBykeyConfig()
 						} else {
 							normalizeBykeyConfig(&recovered.BykeyConfig)
+						}
+						if recovered.SupplierConfig.BaseURL == "" {
+							recovered.SupplierConfig = defaultSupplierConfig()
+						} else {
+							normalizeSupplierConfig(&recovered.SupplierConfig)
 						}
 						v.data = recovered
 						loadedOK = true
@@ -658,6 +672,7 @@ func toAccountView(a LocalOAuthAccount) LocalAccountView {
 		LastError:         a.LastError,
 		CreatedAt:         a.CreatedAt,
 		LastHealth:        a.LastHealth,
+		SupplierListing:   a.SupplierListing,
 		VerificationCount: len(a.ModelVerifications),
 	}
 	if out.LastHealth != nil && out.LastHealth.Quota5hResetAt != "" {
@@ -1031,6 +1046,97 @@ func (v *LocalVault) UpdateAccount(id string, patch map[string]string) (*LocalAc
 		}
 	}
 	return nil, nil
+}
+
+func (v *LocalVault) UpdateAccountSupplierListing(id string, ls AccountSupplierListing) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.Accounts {
+		if v.data.Accounts[i].ID == id && !v.data.Accounts[i].Deleted {
+			cp := ls
+			v.data.Accounts[i].SupplierListing = &cp
+			return v.saveLocked()
+		}
+	}
+	return fmt.Errorf("账号不存在或已移除")
+}
+
+func (v *LocalVault) GetSupplierConfigSecret() SupplierAutoListConfig {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	cfg := v.data.SupplierConfig
+	normalizeSupplierConfig(&cfg)
+	return cfg
+}
+
+func (v *LocalVault) GetSupplierConfigView() SupplierAutoListConfigView {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	cfg := v.data.SupplierConfig
+	normalizeSupplierConfig(&cfg)
+	prev := cfg.APIKeyPreview
+	if prev == "" && cfg.APIKey != "" {
+		prev = maskSecretStr(cfg.APIKey, 6, 4)
+	}
+	return SupplierAutoListConfigView{
+		Enabled:         cfg.Enabled,
+		Configured:      strings.TrimSpace(cfg.APIKey) != "",
+		BaseURL:         cfg.BaseURL,
+		APIKeyPreview:   prev,
+		UpstreamMethod:  cfg.UpstreamMethod,
+		OnConflict:      cfg.OnConflict,
+		AutoListOnChild: cfg.AutoListOnChild,
+		UpdatedAt:       cfg.UpdatedAt,
+	}
+}
+
+func (v *LocalVault) SaveSupplierConfig(baseURL, apiKey string, enabled, autoList *bool, upstreamMethod, onConflict string, allowLoopbackHTTP bool) (SupplierAutoListConfigView, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	cfg := v.data.SupplierConfig
+	normalizeSupplierConfig(&cfg)
+	if strings.TrimSpace(baseURL) != "" {
+		cleanURL, err := validateSupplierBaseURL(baseURL, allowLoopbackHTTP)
+		if err != nil {
+			return SupplierAutoListConfigView{}, err
+		}
+		cfg.BaseURL = cleanURL
+	}
+	if k := strings.TrimSpace(apiKey); k != "" {
+		if len(k) > 256 || hasControlOrSpace(k) {
+			return SupplierAutoListConfigView{}, fmt.Errorf("API Key 格式无效（包含空白或过长）")
+		}
+		cfg.APIKey = k
+		cfg.APIKeyPreview = maskSecretStr(k, 6, 4)
+	}
+	if enabled != nil {
+		cfg.Enabled = *enabled
+	}
+	if autoList != nil {
+		cfg.AutoListOnChild = *autoList
+	}
+	if strings.TrimSpace(upstreamMethod) != "" {
+		cfg.UpstreamMethod = normalizeSupplierUpstreamMethod(upstreamMethod)
+	}
+	if strings.TrimSpace(onConflict) != "" {
+		cfg.OnConflict = strings.TrimSpace(onConflict)
+	}
+	normalizeSupplierConfig(&cfg)
+	cfg.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	v.data.SupplierConfig = cfg
+	if err := v.saveLocked(); err != nil {
+		return SupplierAutoListConfigView{}, err
+	}
+	return SupplierAutoListConfigView{
+		Enabled:         cfg.Enabled,
+		Configured:      strings.TrimSpace(cfg.APIKey) != "",
+		BaseURL:         cfg.BaseURL,
+		APIKeyPreview:   cfg.APIKeyPreview,
+		UpstreamMethod:  cfg.UpstreamMethod,
+		OnConflict:      cfg.OnConflict,
+		AutoListOnChild: cfg.AutoListOnChild,
+		UpdatedAt:       cfg.UpdatedAt,
+	}, nil
 }
 
 // SetAccountBrowserSession binds a persistent isolated Chrome profile folder name
