@@ -1,6 +1,6 @@
 //go:build windows
 
-// google转发管理 v1.1.4 — Open Source Unrestricted Local Edition (MIT).
+// google转发管理 v1.1.5 — Open Source Unrestricted Local Edition (MIT).
 // Zero login, zero quota limits, zero card keys, zero cloud dependencies.
 // Unlimited automatic concurrent isolated Chrome windows + direct custom HTTP/SOCKS5/Webshare proxy IP login.
 // Anyone can extract unlimited Google Antigravity refresh tokens, run a local
@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.4"
+const HelperVersion = "1.1.5"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -792,12 +792,27 @@ func main() {
 				return
 			}
 			var body struct {
-				ID string `json:"id"`
+				ID                  string `json:"id"`
+				ConfirmParentDelete bool   `json:"confirm_parent_delete"`
+				ConfirmEmail        string `json:"confirm_email"`
 			}
 			if !readJSON(w, r, &body) {
 				return
 			}
-			removed, err := vault.RemoveFamilyParent(strings.TrimSpace(body.ID))
+			pid := strings.TrimSpace(body.ID)
+			if pRec, exists := vault.GetFamilyParent(pid); exists {
+				if !body.ConfirmParentDelete || !strings.EqualFold(strings.TrimSpace(body.ConfirmEmail), strings.TrimSpace(pRec.Email)) {
+					writeJSON(w, r, http.StatusConflict, map[string]any{
+						"ok":           false,
+						"locked":       true,
+						"need_confirm": true,
+						"email":        pRec.Email,
+						"error":        "母账号已锁定防误删，请完成二次确认（勾选确认并输入母账号邮箱）后再删除",
+					})
+					return
+				}
+			}
+			removed, err := vault.RemoveFamilyParent(pid)
 			if err != nil {
 				writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 				return
@@ -1389,6 +1404,7 @@ func main() {
 				Email        string `json:"email"`
 				Note         string `json:"note"`
 				TierTag      string `json:"tier_tag"`
+				AccountRole  string `json:"account_role"`
 			}
 			if !readJSON(w, r, &body) {
 				return
@@ -1415,12 +1431,18 @@ func main() {
 			if em == "" {
 				em = "manual-" + randomHexID("", 4) + "@gmail.com"
 			}
+			impRole, okImpRole := normalizeAccountRole(body.AccountRole)
+			if !okImpRole {
+				impRole = ""
+			}
 			acct, err := vault.UpsertAccount(LocalOAuthAccount{
 				GoogleSub:    sub,
 				Email:        em,
 				DisplayName:  name,
 				Scopes:       atRes.Scope,
 				RefreshToken: rt,
+				AccountRole:  impRole,
+				Locked:       impRole == "parent",
 				Note:         strings.TrimSpace(body.Note),
 				TierTag:      strings.TrimSpace(body.TierTag),
 			})
@@ -1545,12 +1567,12 @@ func main() {
 			if !readJSON(w, r, &discard) {
 				return
 			}
-			removed, emails, err := vault.CleanupRevokedAccounts()
+			removed, skippedLocked, emails, err := vault.CleanupRevokedAccounts()
 			if err != nil {
 				writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
-			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "removed": removed, "emails": emails})
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "removed": removed, "skipped_locked": skippedLocked, "emails": emails})
 			return
 
 		case "/api/local/accounts/purge":
@@ -1559,14 +1581,26 @@ func main() {
 				return
 			}
 			var body struct {
-				ID string `json:"id"`
+				ID                  string `json:"id"`
+				ConfirmParentDelete bool   `json:"confirm_parent_delete"`
+				ConfirmEmail        string `json:"confirm_email"`
 			}
 			if !readJSON(w, r, &body) {
 				return
 			}
-			purged, err := vault.PurgeAccount(strings.TrimSpace(body.ID))
+			purged, blocked, acctEmail, err := vault.PurgeAccountProtected(strings.TrimSpace(body.ID), body.ConfirmParentDelete, body.ConfirmEmail)
 			if err != nil {
 				writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			if blocked {
+				writeJSON(w, r, http.StatusConflict, map[string]any{
+					"ok":           false,
+					"locked":       true,
+					"need_confirm": true,
+					"email":        acctEmail,
+					"error":        "该归档账号曾为锁定母账号，彻底清除需完成二次确认（输入邮箱确认）",
+				})
 				return
 			}
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "purged": purged})
@@ -1597,9 +1631,30 @@ func main() {
 					return
 				}
 				if r.Method == http.MethodDelete {
-					okDel, bs, err := vault.SoftDeleteAccount(id)
+					var delBody struct {
+						ConfirmParentDelete bool   `json:"confirm_parent_delete"`
+						ConfirmEmail        string `json:"confirm_email"`
+					}
+					if r.Body != nil {
+						raw, _ := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+						if len(strings.TrimSpace(string(raw))) > 0 {
+							_ = json.Unmarshal(raw, &delBody)
+						}
+					}
+					okDel, blocked, acctEmail, acctRole, bs, err := vault.SoftDeleteAccountProtected(id, delBody.ConfirmParentDelete, delBody.ConfirmEmail)
 					if err != nil {
 						writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+						return
+					}
+					if blocked {
+						writeJSON(w, r, http.StatusConflict, map[string]any{
+							"ok":           false,
+							"locked":       true,
+							"need_confirm": true,
+							"account_role": acctRole,
+							"email":        acctEmail,
+							"error":        "该账号为已锁定的母账号，禁止直接移除！请完成二次确认（勾选确认并输入母账号邮箱）后再移除。",
+						})
 						return
 					}
 					if !okDel {
@@ -1627,6 +1682,36 @@ func main() {
 					return
 				}
 				switch action {
+				case "role":
+					var body struct {
+						AccountRole   string `json:"account_role"`
+						ConfirmUnlock bool   `json:"confirm_unlock"`
+					}
+					if !readJSON(w, r, &body) {
+						return
+					}
+					updated, needConfirm, err := vault.SetAccountRole(id, body.AccountRole, body.ConfirmUnlock)
+					if err != nil {
+						st := http.StatusBadRequest
+						if needConfirm {
+							st = http.StatusConflict
+						}
+						writeJSON(w, r, st, map[string]any{
+							"ok":           false,
+							"locked":       needConfirm,
+							"need_confirm": needConfirm,
+							"email":        acct.Email,
+							"error":        err.Error(),
+						})
+						return
+					}
+					if updated == nil {
+						writeJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在"})
+						return
+					}
+					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "account": updated})
+					return
+
 				case "token":
 					var discard map[string]any
 					if !readJSON(w, r, &discard) {
@@ -1922,6 +2007,27 @@ func main() {
 				"message": msg,
 				"session": v,
 			})
+			return
+
+		case "/session/role":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				SessionID     string `json:"session_id"`
+				AccountRole   string `json:"account_role"`
+				ConfirmUnlock bool   `json:"confirm_unlock"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			v, err := mgr.SetSessionRole(strings.TrimSpace(body.SessionID), body.AccountRole, body.ConfirmUnlock)
+			if err != nil {
+				writeJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "session": v})
 			return
 
 		case "/session/step":

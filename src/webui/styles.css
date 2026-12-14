@@ -533,6 +533,17 @@ td.mono{font-family:Consolas,ui-monospace,monospace;font-size:11.5px}
 .fam-prompt.err{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.4);color:#fecaca}
 .disp-tag{display:inline-block;padding:1px 5px;border-radius:4px;font-size:10px;background:rgba(245,158,11,.16);color:#fcd34d;border:1px solid rgba(245,158,11,.35);margin-left:4px}
 
+/* Parent / Child Role Badges, Lock Protection & 2-Step Confirmation */
+.b.parent{background:rgba(245,158,11,.18);color:#fde68a;border-color:rgba(245,158,11,.48);font-weight:600}
+.b.child{background:rgba(56,189,248,.14);color:#7dd3fc;border-color:rgba(56,189,248,.38)}
+.b.lock{background:rgba(251,191,36,.12);color:#fcd34d;border-color:rgba(251,191,36,.4)}
+.role-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 8px;border-radius:6px;background:#0a101c;border:1px solid #1f2e47;font-size:11.5px}
+.role-bar.is-parent{background:rgba(245,158,11,.08);border-color:rgba(245,158,11,.4)}
+.role-bar.is-child{background:rgba(56,189,248,.07);border-color:rgba(56,189,248,.32)}
+tr.row-parent td:first-child{border-left:3px solid #f59e0b}
+tr.row-parent{background:rgba(245,158,11,.04)}
+.danger-box{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);border-radius:8px;padding:10px 12px;color:#fecaca;font-size:12.5px}
+
 @media(max-width:960px){
   .sidebar{width:190px}
   .kpi-grid{grid-template-columns:repeat(2,1fr)}

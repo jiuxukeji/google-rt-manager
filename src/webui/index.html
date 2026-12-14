@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.4 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.5 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.1.4 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.1.5 · ∞ 无限制</span>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
       </header>
@@ -578,6 +578,8 @@
               </div>
               <div class="chips" id="oauthChips">
                 <span class="chip active" data-v="ALL" onclick="setOAuthFilter('ALL')">全部</span>
+                <span class="chip" data-v="parent" onclick="setOAuthFilter('parent')">👑 母账号(锁定)</span>
+                <span class="chip" data-v="child" onclick="setOAuthFilter('child')">🧩 子账号</span>
                 <span class="chip" data-v="valid" onclick="setOAuthFilter('valid')">有效</span>
                 <span class="chip" data-v="bad" onclick="setOAuthFilter('bad')">异常</span>
               </div>
@@ -738,7 +740,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.1.4 MIT Open Source</span>
+      <span class="sb-item mono">v1.1.5 MIT Open Source</span>
     </div>
   </footer>
 </div>
@@ -836,6 +838,34 @@
       <button class="sm" onclick="closeModal('#bykeyBatchModal')">关闭</button>
       <button class="soft sm" id="btnBkGenJson" onclick="runBykeyBatch(true)">📋 仅生成并复制标准批量 JSON</button>
       <button class="gold" id="btnBkSubmitBatch" onclick="runBykeyBatch(false)">🚀 直接调用 Open API 批量提交上号</button>
+    </div>
+  </div>
+</div>
+
+<!-- Parent Account Lock / Second-Confirmation Modal -->
+<div class="overlay" id="parentConfirmModal">
+  <div class="modal" style="max-width:490px;border-color:rgba(239,68,68,.55)">
+    <div class="card-hd">
+      <h2 id="pcTitle" style="color:#fca5a5">🔒 母账号已锁定 — 防误删二次确认</h2>
+      <button class="sm" onclick="closeModal('#parentConfirmModal')">取消</button>
+    </div>
+    <div class="danger-box">
+      <div id="pcDesc" style="margin-bottom:8px;line-height:1.6"></div>
+      <div style="font-size:12px;color:#fecaca">目标母账号：<b class="mono" id="pcTargetEmail" style="color:#fff"></b>
+        <button class="sm soft" style="margin-left:8px;padding:2px 7px" onclick="copyText($('#pcTargetEmail').textContent,'母账号邮箱已复制')">复制邮箱</button>
+      </div>
+    </div>
+    <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;color:#fde68a;margin:12px 0 10px;line-height:1.5">
+      <input type="checkbox" id="pcCheck" style="width:auto;margin:2px 0 0">
+      <span id="pcCheckLabel">第 1 步确认：我已知晓该账号为重要母账号（已锁定防误删），确认解锁并继续操作</span>
+    </label>
+    <div class="field" style="margin-bottom:12px">
+      <label for="pcEmailInput" style="color:#fca5a5">第 2 步确认：请手动输入上方完整母账号邮箱以解锁确认按钮</label>
+      <input id="pcEmailInput" class="mono" autocomplete="off" spellcheck="false" placeholder="请输入完整的母账号邮箱地址">
+    </div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="sm" onclick="closeModal('#parentConfirmModal')">取消（保留母账号）</button>
+      <button class="danger" id="pcConfirmBtn" disabled>🔒 确认解锁并移除母账号</button>
     </div>
   </div>
 </div>

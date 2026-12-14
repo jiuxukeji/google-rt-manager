@@ -173,6 +173,9 @@ type Session struct {
 	VerifyMode       string              `json:"verify_mode,omitempty"`
 	Note             string              `json:"note"`
 	TierTag          string              `json:"tier_tag"`
+	AccountRole      string              `json:"account_role,omitempty"`
+	SavedAccountID   string              `json:"saved_account_id,omitempty"`
+	SavedEmail       string              `json:"-"`
 	AuthURL          string              `json:"auth_url,omitempty"`
 	Code             string              `json:"code,omitempty"`
 	Error            string              `json:"error,omitempty"`
@@ -217,6 +220,8 @@ type SessionView struct {
 	VerifyMode       string              `json:"verify_mode,omitempty"`
 	Note             string              `json:"note"`
 	TierTag          string              `json:"tier_tag"`
+	AccountRole      string              `json:"account_role,omitempty"`
+	SavedAccountID   string              `json:"saved_account_id,omitempty"`
 	AuthURL          string              `json:"auth_url,omitempty"`
 	Code             string              `json:"code,omitempty"`
 	Error            string              `json:"error,omitempty"`
@@ -414,6 +419,9 @@ func (m *SessionManager) toViewLocked(s *Session) SessionView {
 			}
 		}
 	}
+	if acctEmail == "" && s.SavedEmail != "" {
+		acctEmail = s.SavedEmail
+	}
 	return SessionView{
 		ID:               s.ID,
 		Slot:             s.Slot,
@@ -435,6 +443,8 @@ func (m *SessionManager) toViewLocked(s *Session) SessionView {
 		VerifyMode:       s.VerifyMode,
 		Note:             s.Note,
 		TierTag:          s.TierTag,
+		AccountRole:      s.AccountRole,
+		SavedAccountID:   s.SavedAccountID,
 		AuthURL:          s.AuthURL,
 		Code:             s.Code,
 		Error:            s.Error,
@@ -603,8 +613,12 @@ func (m *SessionManager) startCallbackServerLocked(s *Session, port int, expecte
 		}
 		m.mu.Lock()
 		accountEmail := ""
-		if cur, exists := m.sessions[sessionID]; exists && cur.Creds != nil {
-			accountEmail = strings.TrimSpace(cur.Creds.Email)
+		curRole := ""
+		if cur, exists := m.sessions[sessionID]; exists {
+			curRole = cur.AccountRole
+			if cur.Creds != nil {
+				accountEmail = strings.TrimSpace(cur.Creds.Email)
+			}
 		}
 		m.mu.Unlock()
 
@@ -612,7 +626,19 @@ func (m *SessionManager) startCallbackServerLocked(s *Session, port int, expecte
 		if accountEmail != "" {
 			emailLine = fmt.Sprintf(`<div class="acct">当前账号：%s</div>`, html.EscapeString(accountEmail))
 		}
-		nextHref := "/go-oauth?state=" + url.QueryEscape(expectedState)
+		stEsc := url.QueryEscape(expectedState)
+		nextHref := "/go-oauth?state=" + stEsc
+		parentHref := "/set-role?state=" + stEsc + "&role=parent"
+		childHref := "/set-role?state=" + stEsc + "&role=child"
+		parentCls, childCls := "rbtn", "rbtn"
+		roleStatus := `<div class="rstat">请选择该账号类型（可选，也可提取后再设置）：</div>`
+		if curRole == "parent" {
+			parentCls = "rbtn on-parent"
+			roleStatus = `<div class="rstat p">✓ 已设为：<b>👑 母账号</b>（提取入库后自动锁定防误删，移除需二次确认）</div>`
+		} else if curRole == "child" {
+			childCls = "rbtn on-child"
+			roleStatus = `<div class="rstat c">✓ 已设为：<b>🧩 子账号</b></div>`
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -620,15 +646,49 @@ func (m *SessionManager) startCallbackServerLocked(s *Session, port int, expecte
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 		_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>✓ 登录完成 — google转发管理</title><style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1220;color:#edf2fc;font-family:system-ui,'Microsoft YaHei',sans-serif;padding:24px;box-sizing:border-box}
-.card{max-width:480px;width:100%%;background:#121b2d;border:1px solid #24344f;border-radius:14px;padding:34px 30px;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.55)}
-.badge{display:inline-flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:999px;background:rgba(16,185,129,.16);border:1px solid rgba(52,211,153,.45);color:#4ade80;font-size:28px;font-weight:700;margin-bottom:14px}
+.card{max-width:520px;width:100%%;background:#121b2d;border:1px solid #24344f;border-radius:14px;padding:32px 28px;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.55)}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:54px;height:54px;border-radius:999px;background:rgba(16,185,129,.16);border:1px solid rgba(52,211,153,.45);color:#4ade80;font-size:26px;font-weight:700;margin-bottom:12px}
 h1{margin:0 0 8px;font-size:24px;color:#4ade80}
 .acct{display:inline-block;margin:6px 0 10px;padding:4px 12px;border-radius:999px;background:#0c1424;border:1px solid #253654;color:#93c5fd;font-size:13px;font-family:Consolas,monospace}
-p{margin:8px 0 22px;color:#9fb0cc;font-size:14px;line-height:1.65}
+p{margin:6px 0 16px;color:#9fb0cc;font-size:13.5px;line-height:1.65}
+.role-box{background:#0c1424;border:1px solid #1e2d47;border-radius:10px;padding:14px 14px 16px;margin:0 0 20px}
+.rstat{font-size:12.5px;color:#94a3b8;margin-bottom:12px}
+.rstat.p{color:#fcd34d}
+.rstat.c{color:#7dd3fc}
+.rrow{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.rbtn{display:inline-block;padding:9px 16px;border-radius:8px;border:1px solid #2a3b59;background:#142036;color:#cbd5e1;font-size:13px;font-weight:600;text-decoration:none}
+.rbtn:hover{border-color:#64748b;color:#fff}
+.rbtn.on-parent{background:rgba(245,158,11,.18);border-color:#f59e0b;color:#fde68a}
+.rbtn.on-child{background:rgba(56,189,248,.16);border-color:#38bdf8;color:#bae6fd}
 .btn{display:inline-block;padding:12px 26px;border-radius:9px;background:linear-gradient(135deg,#f59e0b,#d97706);color:#0b1220;font-weight:700;font-size:15px;text-decoration:none;box-shadow:0 8px 24px rgba(245,158,11,.28)}
 .btn:hover{filter:brightness(1.06)}
-.tip{margin-top:18px;font-size:12px;color:#64748b}
-</style></head><body><div class="card"><div class="badge">✓</div><h1>登录完成</h1>%s<p>谷歌账号已成功登录（不再跳转 Cloud Shell 页面）。<br>准备好后点击下方按钮，直接进入 <b>RT 提取授权界面</b>。</p><a class="btn" href="%s">下一步：跳转 RT 提取界面 →</a><div class="tip">也可以在桌面控制台窗口卡片点击「下一步：跳转提取 RT」</div></div></body></html>`, emailLine, nextHref)
+.tip{margin-top:16px;font-size:12px;color:#64748b}
+</style></head><body><div class="card"><div class="badge">✓</div><h1>登录完成</h1>%s<p>谷歌账号已成功登录（不再跳转 Cloud Shell 页面）。</p><div class="role-box">%s<div class="rrow"><a class="%s" href="%s">👑 设为母账号（自动锁定防误删）</a><a class="%s" href="%s">🧩 设为子账号</a></div></div><a class="btn" href="%s">下一步：跳转 RT 提取界面 →</a><div class="tip">也可以在桌面控制台窗口卡片或本地账号库随时设置角色</div></div></body></html>`, emailLine, roleStatus, parentCls, parentHref, childCls, childHref, nextHref)
+	})
+	mux.HandleFunc("/set-role", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedHostHeader(r.Host, port) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+		if expectedState != "" {
+			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		role, okRole := normalizeAccountRole(r.URL.Query().Get("role"))
+		if !okRole {
+			http.Error(w, "Invalid Role", http.StatusBadRequest)
+			return
+		}
+		_, _ = m.SetSessionRole(sessionID, role, false)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/login-done?state="+url.QueryEscape(expectedState), http.StatusFound)
 	})
 	mux.HandleFunc("/go-oauth", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -726,6 +786,7 @@ p{margin:8px 0 22px;color:#9fb0cc;font-size:14px;line-height:1.65}
 						ActiveProxy:   cur.ActiveProxy,
 						Note:          cur.Note,
 						TierTag:       cur.TierTag,
+						AccountRole:   cur.AccountRole,
 						ProxyIP:       cur.ProxyIP,
 						ProxyCountry:  cur.ProxyCountry,
 						ProxyRegion:   cur.ProxyRegion,
@@ -931,6 +992,39 @@ func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyO
 	if startSmartFlow {
 		go m.runSmartFlow(sessionID)
 	}
+	return &v, nil
+}
+
+// SetSessionRole updates whether a session's Google account is marked as parent (auto-locked) or child.
+// If the account has already been saved to LocalVault, it synchronizes the role & lock status immediately.
+func (m *SessionManager) SetSessionRole(sessionID, rawRole string, confirmUnlock bool) (*SessionView, error) {
+	role, ok := normalizeAccountRole(rawRole)
+	if !ok {
+		return nil, fmt.Errorf("非法的账号角色（仅支持 parent 母账号 / child 子账号 / 空）")
+	}
+	m.mu.Lock()
+	s, exists := m.sessions[sessionID]
+	if !exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("会话不存在或已过期")
+	}
+	savedID := s.SavedAccountID
+	m.mu.Unlock()
+
+	if savedID != "" && m.vault != nil {
+		if _, _, err := m.vault.SetAccountRole(savedID, role, confirmUnlock); err != nil {
+			return nil, err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok2 := m.sessions[sessionID]
+	if !ok2 {
+		return nil, fmt.Errorf("会话不存在或已过期")
+	}
+	cur.AccountRole = role
+	v := m.toViewLocked(cur)
 	return &v, nil
 }
 
@@ -1996,6 +2090,7 @@ func (m *SessionManager) List() ([]SessionView, int) {
 type LocalStartSessionReq struct {
 	Note            string `json:"note"`
 	TierTag         string `json:"tier_tag"`
+	AccountRole     string `json:"account_role"` // ""|parent|child
 	AutoOpen        *bool  `json:"auto_open"`
 	AutoPilot       *bool  `json:"auto_pilot"`
 	KeepBrowserOpen *bool  `json:"keep_browser_open"`
@@ -2017,6 +2112,7 @@ type localOAuthCompleteParams struct {
 	ActiveProxy   string
 	Note          string
 	TierTag       string
+	AccountRole   string
 	ProxyIP       string
 	ProxyCountry  string
 	ProxyRegion   string
@@ -2116,12 +2212,17 @@ func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionVi
 	if req.KeepBrowserOpen != nil {
 		keepBrowserOpen = *req.KeepBrowserOpen
 	}
+	initRole, okRole := normalizeAccountRole(req.AccountRole)
+	if !okRole {
+		initRole = ""
+	}
 	m.mu.Lock()
 	if s, ok := m.sessions[prep.ID]; ok {
 		s.PKCEVerifier = verifier
 		s.VerifyMode = verifyMode
 		s.KeepBrowserOpen = keepBrowserOpen
 		s.DirectProxyRaw = directRaw
+		s.AccountRole = initRole
 	}
 	m.mu.Unlock()
 
@@ -2156,12 +2257,21 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		email = "antigravity.user@gmail.com"
 	}
 
+	latestRole := p.AccountRole
+	m.mu.Lock()
+	if cur, ok := m.sessions[p.SessionID]; ok && cur.AccountRole != "" {
+		latestRole = cur.AccountRole
+	}
+	m.mu.Unlock()
+
 	acct, err := m.vault.UpsertAccount(LocalOAuthAccount{
 		GoogleSub:      res.GoogleSub,
 		Email:          email,
 		DisplayName:    res.DisplayName,
 		Scopes:         res.Scopes,
 		RefreshToken:   res.RefreshToken,
+		AccountRole:    latestRole,
+		Locked:         latestRole == "parent",
 		Note:           p.Note,
 		TierTag:        p.TierTag,
 		BrowserSession: p.SessionID,
@@ -2173,6 +2283,22 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		msg := "本地加密库写入失败: " + err.Error()
 		m.concludeLocalError(p.SessionID, msg, "✗ "+msg)
 		return
+	}
+
+	var syncRole string
+	m.mu.Lock()
+	if cur, ok := m.sessions[p.SessionID]; ok {
+		cur.SavedAccountID = acct.ID
+		cur.SavedEmail = acct.Email
+		if cur.AccountRole == "" && acct.AccountRole != "" {
+			cur.AccountRole = acct.AccountRole
+		} else if cur.AccountRole != "" && cur.AccountRole != acct.AccountRole {
+			syncRole = cur.AccountRole
+		}
+	}
+	m.mu.Unlock()
+	if syncRole != "" {
+		_, _, _ = m.vault.SetAccountRole(acct.ID, syncRole, false)
 	}
 
 	if p.ProxyIP != "" {

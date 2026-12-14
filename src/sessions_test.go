@@ -984,6 +984,140 @@ func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
 	}
 }
 
+func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
+	prevCID, prevSec := getActiveOAuthClient()
+	setActiveOAuthClient("123456-test.apps.googleusercontent.com", "test-secret")
+	defer setActiveOAuthClient(prevCID, prevSec)
+
+	tmpDir := t.TempDir()
+	v, err := openLocalVault(filepath.Join(tmpDir, "vault_role.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := newSessionManager(30*time.Second, "", true, v, 0)
+	defer mgr.ShutdownAll()
+
+	sv, _, err := mgr.Prepare(false, "mom-sess", "ultra5x", &SessionCredentials{Email: "mom@gmail.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, challenge, state := generatePKCELocal()
+	authURL := buildAntigravityAuthURL(sv.Port, state, challenge)
+	if _, err := mgr.Launch(sv.ID, authURL, false, "", "guided", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	noRedirect := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	badRoleResp, err := noRedirect.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/set-role?state=bad&role=parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badRoleResp.Body.Close()
+	if badRoleResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid state on /set-role, got %d", badRoleResp.StatusCode)
+	}
+	setRoleResp, err := noRedirect.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/set-role?state=" + state + "&role=parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = setRoleResp.Body.Close()
+	if setRoleResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 redirect on /set-role, got %d", setRoleResp.StatusCode)
+	}
+	doneResp, err := noRedirect.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/login-done?state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneBody, _ := io.ReadAll(doneResp.Body)
+	_ = doneResp.Body.Close()
+	if !strings.Contains(string(doneBody), "母账号") || !strings.Contains(string(doneBody), "自动锁定防误删") {
+		t.Fatalf("expected /login-done to display locked parent badge after /set-role, got: %s", string(doneBody))
+	}
+
+	parentAcct, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "mom@gmail.com",
+		RefreshToken: "1//0g_parent_token_001",
+		AccountRole:  "parent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parentAcct.AccountRole != "parent" || !parentAcct.Locked {
+		t.Fatalf("parent account MUST be auto-locked, got role=%q locked=%v", parentAcct.AccountRole, parentAcct.Locked)
+	}
+	reUpsert, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "mom@gmail.com",
+		RefreshToken: "1//0g_parent_token_002",
+		AccountRole:  "child",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reUpsert.AccountRole != "parent" || !reUpsert.Locked {
+		t.Fatalf("re-upserting existing parent MUST NOT silently demote or unlock, got role=%q locked=%v", reUpsert.AccountRole, reUpsert.Locked)
+	}
+
+	childAcct, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "kid@gmail.com",
+		RefreshToken: "1//0g_child_token_001",
+		AccountRole:  "child",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childAcct.AccountRole != "child" || childAcct.Locked {
+		t.Fatalf("child account MUST NOT be locked, got role=%q locked=%v", childAcct.AccountRole, childAcct.Locked)
+	}
+
+	_, _ = v.UpdateAccount(parentAcct.ID, map[string]string{"status": "revoked"})
+	_, _ = v.UpdateAccount(childAcct.ID, map[string]string{"status": "revoked"})
+	removed, skippedLocked, _, err := v.CleanupRevokedAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 || skippedLocked != 1 {
+		t.Fatalf("expected CleanupRevokedAccounts removed=1 skippedLocked=1, got removed=%d skippedLocked=%d", removed, skippedLocked)
+	}
+	if pCheck, ok := v.GetAccount(parentAcct.ID); !ok || pCheck.Deleted {
+		t.Fatalf("locked parent MUST NOT be deleted by CleanupRevokedAccounts!")
+	}
+
+	if _, needConfirm, err := v.SetAccountRole(parentAcct.ID, "child", false); err == nil || !needConfirm {
+		t.Fatalf("expected demoting locked parent without confirmUnlock to fail with needConfirm=true")
+	}
+	if del, blocked, _, _, _, _ := v.SoftDeleteAccountProtected(parentAcct.ID, false, ""); del || !blocked {
+		t.Fatalf("expected unconfirmed parent delete to be blocked")
+	}
+	if del, blocked, _, _, _, _ := v.SoftDeleteAccountProtected(parentAcct.ID, true, "wrong@gmail.com"); del || !blocked {
+		t.Fatalf("expected mismatched confirmEmail parent delete to be blocked")
+	}
+
+	demoted, needConfirm, err := v.SetAccountRole(parentAcct.ID, "child", true)
+	if err != nil || needConfirm || demoted.AccountRole != "child" || demoted.Locked {
+		t.Fatalf("expected confirmed demote to succeed and unlock, got %+v err=%v", demoted, err)
+	}
+	relocked, _, err := v.SetAccountRole(parentAcct.ID, "parent", false)
+	if err != nil || relocked.AccountRole != "parent" || !relocked.Locked {
+		t.Fatalf("expected setting back to parent to auto-lock, got %+v err=%v", relocked, err)
+	}
+
+	delOK, blocked, _, _, _, err := v.SoftDeleteAccountProtected(parentAcct.ID, true, "MOM@GMAIL.COM")
+	if err != nil || blocked || !delOK {
+		t.Fatalf("expected confirmed parent delete with matching email to succeed, got ok=%v blocked=%v err=%v", delOK, blocked, err)
+	}
+	if purged, pBlocked, _, _ := v.PurgeAccountProtected(parentAcct.ID, false, ""); purged || !pBlocked {
+		t.Fatalf("expected unconfirmed purge of archived parent to be blocked")
+	}
+	purged, pBlocked, _, err := v.PurgeAccountProtected(parentAcct.ID, true, "mom@gmail.com")
+	if err != nil || pBlocked || !purged {
+		t.Fatalf("expected confirmed purge of archived parent to succeed, got purged=%v blocked=%v err=%v", purged, pBlocked, err)
+	}
+}
+
 func itoaPort(p int) string {
 	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }

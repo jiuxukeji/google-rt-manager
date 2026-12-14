@@ -539,6 +539,26 @@ function renderSessions(list){
     }
     if(s.error)card.appendChild(el('div','err-txt',s.error));
 
+    if(s.login_detected||s.stage==='login_done'||s.stage==='waiting'||s.stage==='code_received'||s.stage==='extracting'||s.stage==='verifying'||s.stage==='done'||Boolean(s.saved_account_id)){
+      const rb=el('div','role-bar'+(s.account_role==='parent'?' is-parent':(s.account_role==='child'?' is-child':'')));
+      const rTxt=s.account_role==='parent'?'👑 母账号 · 🔒 已锁定防误删':(s.account_role==='child'?'🧩 子账号':'账号类型（登录后可设）：未标记');
+      const rLbl=el('span',null,rTxt);
+      rLbl.style.color=s.account_role==='parent'?'#fde68a':(s.account_role==='child'?'#7dd3fc':'var(--soft)');
+      rLbl.style.fontWeight=s.account_role?'600':'400';
+      rb.appendChild(rLbl);
+      const rActs=el('div','actions');
+      const bp=el('button','sm '+(s.account_role==='parent'?'gold':'soft'),s.account_role==='parent'?'✓ 母账号(锁定)':'👑 设为母账号');
+      bp.disabled=s.account_role==='parent';
+      bp.onclick=()=>setSessionAccountRole(s,'parent');
+      rActs.appendChild(bp);
+      const bc=el('button','sm '+(s.account_role==='child'?'primary':'soft'),s.account_role==='child'?'✓ 子账号':'🧩 设为子账号');
+      bc.disabled=s.account_role==='child';
+      bc.onclick=()=>setSessionAccountRole(s,'child');
+      rActs.appendChild(bc);
+      rb.appendChild(rActs);
+      card.appendChild(rb);
+    }
+
     if(s.active){
       const ops=el('div','actions');
       if(s.stage==='login_google'){
@@ -580,6 +600,34 @@ function renderSessions(list){
     }
     grid.appendChild(card);
   }
+}
+
+async function setSessionAccountRole(s,role){
+  const isLockedParent=s.account_role==='parent'&&Boolean(s.saved_account_id)&&role!=='parent';
+  if(isLockedParent){
+    const savedAcct=STATE.accounts.find(x=>x.id===s.saved_account_id);
+    const targetEmail=(savedAcct&&savedAcct.email)||s.account_email||'母账号';
+    openParentConfirmModal({
+      title:'🔒 解锁母账号并修改为子账号 — 二次确认',
+      desc:'该账号已入库并标记为「👑 母账号（已锁定防误删）」。将其修改为子账号后将解除锁定保护！',
+      email:targetEmail,
+      checkLabel:'第 1 步确认：我确认要解除该母账号的锁定保护并改为子账号',
+      btnLabel:'确认解锁并改为子账号',
+      onConfirm:async()=>{
+        await jpost('/session/role',{session_id:s.session_id,account_role:role,confirm_unlock:true});
+        toast('已解锁并改为子账号','ok');
+        await pollSessions();
+        await loadLocalDashboard();
+      },
+    });
+    return;
+  }
+  try{
+    await jpost('/session/role',{session_id:s.session_id,account_role:role,confirm_unlock:false});
+    toast(role==='parent'?'已设为「👑 母账号」并将自动锁定防误删':'已设为「🧩 子账号」','ok');
+    await pollSessions();
+    if(s.saved_account_id)await loadLocalDashboard();
+  }catch(e){toast('设置角色失败：'+e.message,'err');}
 }
 
 async function reopenSession(sessionId,mode){
@@ -646,7 +694,9 @@ async function loadLocalDashboard(){
   if($('#cntOAuth'))$('#cntOAuth').textContent=String(STATE.accounts.length);
   if($('#kOAuth'))$('#kOAuth').textContent=String(STATE.accounts.length);
   const vOk=STATE.accounts.filter(x=>x.status==='valid').length;
-  if($('#kOAuthSub'))$('#kOAuthSub').textContent=vOk+' 有效 · '+(STATE.accounts.length-vOk)+' 异常';
+  const pCnt=STATE.accounts.filter(x=>x.account_role==='parent'||x.locked).length;
+  const cCnt=STATE.accounts.filter(x=>x.account_role==='child').length;
+  if($('#kOAuthSub'))$('#kOAuthSub').textContent=vOk+' 有效 · '+pCnt+' 👑锁定母号 · '+cCnt+' 子号';
   const verified=STATE.accounts.filter(x=>x.last_verification);
   if($('#kVerify')){
     if(verified.length){
@@ -722,11 +772,13 @@ function renderAccounts(){
   const q=($('#qOAuth')?.value||'').trim().toLowerCase();
   const ft=fT?.value||'', fd=fD?.value||'';
   const list=STATE.accounts.filter(a=>{
+    if(STATE.filter==='parent'&&!(a.account_role==='parent'||a.locked))return false;
+    if(STATE.filter==='child'&&a.account_role!=='child')return false;
     if(STATE.filter==='valid'&&a.status!=='valid')return false;
     if(STATE.filter==='bad'&&a.status==='valid')return false;
     if(ft&&(a.tier_tag||'')!==ft)return false;
     if(fd&&String(a.created_at||'').slice(0,10)!==fd)return false;
-    if(q&&!`${a.email} ${a.proxy_ip||''} ${a.note||''} ${a.tier_tag||''}`.toLowerCase().includes(q))return false;
+    if(q&&!`${a.email} ${a.proxy_ip||''} ${a.note||''} ${a.tier_tag||''} ${a.account_role||''}`.toLowerCase().includes(q))return false;
     return true;
   });
   const box=$('#oauthContainer');box.innerHTML='';
@@ -740,9 +792,14 @@ function renderAccounts(){
     const stMap={valid:'RT 有效',revoked:'已失效',error:'异常',disabled:'已停用'};
     const liveCls={alive:'valid',banned:'revoked',kicked_from_family:'revoked',revoked:'revoked',validation_required:'cooldown',exhausted_5h:'cooldown',exhausted_weekly:'revoked',network_error:''};
     for(const a of list){
-      const tr=el('tr');
+      const isParent=a.account_role==='parent'||Boolean(a.locked);
+      const tr=el('tr',isParent?'row-parent':'');
       const tdEm=el('td');
+      const roleBadges=isParent
+        ?'<span class="b parent">👑 母账号</span><span class="b lock">🔒 已锁定</span>'
+        :(a.account_role==='child'?'<span class="b child">🧩 子账号</span>':'<span class="b" style="opacity:.75">未标角色</span>');
       tdEm.innerHTML='<div>'+escHtml(a.email)+'</div><div class="actions" style="margin-top:3px">'+
+        roleBadges+
         '<span class="b '+(a.tier_tag?'valid':'')+'" style="cursor:pointer" data-edit-tier="1">'+escHtml(a.tier_tag||'未标档位')+'</span>'+
         (a.note?'<span class="hint">'+escHtml(a.note)+'</span>':'')+'</div>';
       const tierEl=tdEm.querySelector('[data-edit-tier]');
@@ -802,10 +859,18 @@ function renderAccounts(){
       const tdOp=el('td');tdOp.style.textAlign='right';
       const ops=el('div','actions');ops.style.justifyContent='flex-end';
       const mk=(l,fn,cls)=>{const b=el('button','sm'+(cls?' '+cls:''),l);b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){toast(e.message,'err');}b.disabled=false;};return b;};
+      if(isParent){
+        ops.appendChild(mk('🔒 转子号',()=>changeAccountRole(a,'child'),'soft'));
+      }else{
+        ops.appendChild(mk('👑 设母号',()=>changeAccountRole(a,'parent'),'gold'));
+        if(a.account_role!=='child'){
+          ops.appendChild(mk('🧩 设子号',()=>changeAccountRole(a,'child'),'soft'));
+        }
+      }
       ops.appendChild(mk('体检',()=>healthCheckOne(a),'primary'));
       ops.appendChild(mk('RT/AT',()=>revealToken(a),'gold'));
       ops.appendChild(mk('验29模型',()=>verifyModels(a),'soft'));
-      ops.appendChild(mk('移除',()=>deleteAccount(a),'danger'));
+      ops.appendChild(mk(isParent?'🔒 移除母号':'移除',()=>deleteAccount(a),'danger'));
       tdOp.appendChild(ops);tr.appendChild(tdOp);
       tb.appendChild(tr);
     }
@@ -816,10 +881,11 @@ function renderAccounts(){
     const dh=el('div','card');dh.style.marginTop='12px';
     dh.innerHTML='<div class="card-hd"><h2 style="font-size:12.5px">已移除账号归档（RT 与本地进程已彻底清除）<span class="subtag">'+STATE.deleted.length+' 条</span></h2></div>';
     for(const a of STATE.deleted.slice(0,20)){
+      const wasParent=a.account_role==='parent'||Boolean(a.locked);
       const row=el('div','actions');row.style.cssText='justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)';
-      row.appendChild(el('span','hint',a.email+(a.proxy_ip?(' · 🇺🇸 '+a.proxy_ip):'')+' · 移除于 '+fmtTime(a.deleted_at)));
-      const pb=el('button','sm danger','彻底清除记录');
-      pb.onclick=async()=>{await jpost('/api/local/accounts/purge',{id:a.id});toast('已彻底清除','info');await loadLocalDashboard();};
+      row.appendChild(el('span','hint',(wasParent?'👑 [原母账号] ':'')+a.email+(a.proxy_ip?(' · 🇺🇸 '+a.proxy_ip):'')+' · 移除于 '+fmtTime(a.deleted_at)));
+      const pb=el('button','sm danger',wasParent?'🔒 二次确认清除':'彻底清除记录');
+      pb.onclick=()=>purgeArchivedAccount(a);
       row.appendChild(pb);
       dh.appendChild(row);
     }
@@ -870,10 +936,108 @@ async function showHistory(a){
   });
   showResultModal('验证历史 · '+a.email,h);
 }
+let PC_ON_CONFIRM=null;
+function openParentConfirmModal(opts){
+  const expected=String(opts.email||'').trim();
+  $('#pcTitle').textContent=opts.title||'🔒 母账号已锁定 — 防误删二次确认';
+  $('#pcDesc').textContent=opts.desc||'该账号已被设为母账号并自动锁定保护。为防止误删重要母账号，必须完成以下两步确认才能继续！';
+  $('#pcTargetEmail').textContent=expected;
+  $('#pcCheckLabel').textContent=opts.checkLabel||'第 1 步确认：我已知晓该账号为重要母账号（已锁定防误删），确认解锁并继续操作';
+  const chk=$('#pcCheck');
+  const inp=$('#pcEmailInput');
+  const btn=$('#pcConfirmBtn');
+  chk.checked=false;
+  inp.value='';
+  btn.textContent=opts.btnLabel||'🔒 确认解锁并移除母账号';
+  btn.disabled=true;
+  PC_ON_CONFIRM=opts.onConfirm||null;
+  const sync=()=>{
+    const match=expected!==''&&inp.value.trim().toLowerCase()===expected.toLowerCase();
+    btn.disabled=!(chk.checked&&match);
+  };
+  chk.onchange=sync;
+  inp.oninput=sync;
+  btn.onclick=async()=>{
+    if(btn.disabled||!PC_ON_CONFIRM)return;
+    btn.disabled=true;
+    const prevTxt=btn.textContent;
+    btn.textContent='执行中…';
+    try{
+      await PC_ON_CONFIRM(inp.value.trim());
+      closeModal('#parentConfirmModal');
+    }catch(e){
+      toast(e.message,'err');
+      btn.textContent=prevTxt;
+      sync();
+    }
+  };
+  openModal('#parentConfirmModal');
+  setTimeout(()=>inp.focus(),80);
+}
+
+async function changeAccountRole(a,targetRole){
+  const isLockedParent=a.account_role==='parent'||Boolean(a.locked);
+  if(isLockedParent&&targetRole!=='parent'){
+    openParentConfirmModal({
+      title:'🔒 解除母账号锁定并改为子账号 — 二次确认',
+      desc:'账号「'+a.email+'」当前为已锁定的母账号。将其改为子账号将解除防误删锁定保护！',
+      email:a.email,
+      checkLabel:'第 1 步确认：我确认要解除此母账号的锁定保护并转为子账号',
+      btnLabel:'确认解锁并改为子账号',
+      onConfirm:async()=>{
+        await jpost('/api/local/accounts/'+a.id+'/role',{account_role:targetRole,confirm_unlock:true});
+        toast('已解锁并转为子账号','ok');
+        await loadLocalDashboard();
+      },
+    });
+    return;
+  }
+  await jpost('/api/local/accounts/'+a.id+'/role',{account_role:targetRole,confirm_unlock:false});
+  toast(targetRole==='parent'?'已将 '+a.email+' 设为「👑 母账号」并自动锁定防误删！':'已将 '+a.email+' 设为「🧩 子账号」','ok');
+  await loadLocalDashboard();
+}
+
 async function deleteAccount(a){
-  if(!confirm('移除账号 '+a.email+' 并清理其本地浏览器临时文件？'))return;
+  const isParent=a.account_role==='parent'||Boolean(a.locked);
+  if(isParent){
+    openParentConfirmModal({
+      title:'🔒 移除已锁定的母账号 — 防误删二次确认',
+      desc:'警告：账号「'+a.email+'」已标记为「👑 母账号」并处于锁定保护状态！移除后将清空其本地 RT 凭据与浏览器临时缓存。请完成下方两步核验以防误删。',
+      email:a.email,
+      checkLabel:'第 1 步确认：我已知晓这是已锁定的重要母账号，确认解锁并移除',
+      btnLabel:'🔒 确认解锁并移除母账号',
+      onConfirm:async(typedEmail)=>{
+        await jreq('/api/local/accounts/'+a.id,'DELETE',{confirm_parent_delete:true,confirm_email:typedEmail});
+        toast('已通过二次确认移除母账号 '+a.email,'ok');
+        await loadLocalDashboard();
+      },
+    });
+    return;
+  }
+  if(!confirm('移除子账号 '+a.email+' 并清理其本地浏览器临时文件？'))return;
   await jreq('/api/local/accounts/'+a.id,'DELETE',{});
   toast('已移除','ok');await loadLocalDashboard();
+}
+
+async function purgeArchivedAccount(a){
+  const wasParent=a.account_role==='parent'||Boolean(a.locked);
+  if(wasParent){
+    openParentConfirmModal({
+      title:'🔒 彻底清除母账号归档记录 — 二次确认',
+      desc:'该归档记录曾为已锁定的母账号「'+a.email+'」，彻底清除后记录将永久消失。',
+      email:a.email,
+      checkLabel:'第 1 步确认：确认永久清除该母账号的历史归档记录',
+      btnLabel:'确认永久清除记录',
+      onConfirm:async(typedEmail)=>{
+        await jpost('/api/local/accounts/purge',{id:a.id,confirm_parent_delete:true,confirm_email:typedEmail});
+        toast('已彻底清除母账号归档记录','info');
+        await loadLocalDashboard();
+      },
+    });
+    return;
+  }
+  await jpost('/api/local/accounts/purge',{id:a.id});
+  toast('已彻底清除','info');await loadLocalDashboard();
 }
 async function refreshAllAccounts(){
   const b=$('#bRefAll');b.disabled=true;b.textContent='并发验活中…';
@@ -885,9 +1049,10 @@ async function refreshAllAccounts(){
   b.disabled=false;b.textContent='并发批量验活';
 }
 async function cleanupRevoked(){
-  if(!confirm('移除所有已失效/异常账号？'))return;
+  if(!confirm('移除所有已失效/异常子账号？（已锁定的母账号将被自动跳过保护，绝不误删）'))return;
   const d=await jpost('/api/local/accounts/cleanup-revoked',{});
-  toast('已清理 '+(d.removed||0)+' 个失效账号','ok');
+  const sk=Number(d.skipped_locked||0);
+  toast('已清理 '+(d.removed||0)+' 个失效账号'+(sk>0?('（🔒 已自动保护跳过 '+sk+' 个锁定母账号）'):''),'ok');
   await loadLocalDashboard();
 }
 async function healthCheckOne(a){
@@ -925,9 +1090,9 @@ async function exportLocalAsBykeyJSON(){
   $('#btnCpBkExport').onclick=()=>copyText(txt,'已复制 '+out.length+' 条 agy.bykey.ai 批量 JSON');
 }
 function exportCsv(){
-  const rows=[['email','proxy_ip','proxy_region','tier_tag','note','status','rt_preview','created_at']];
+  const rows=[['email','account_role','locked','proxy_ip','proxy_region','tier_tag','note','status','rt_preview','created_at']];
   for(const a of STATE.accounts){
-    rows.push([a.email,a.proxy_ip||'',a.proxy_region||'',a.tier_tag||'',a.note||'',a.status,a.rt_preview,a.created_at]);
+    rows.push([a.email,a.account_role||'',a.locked?'true':'false',a.proxy_ip||'',a.proxy_region||'',a.tier_tag||'',a.note||'',a.status,a.rt_preview,a.created_at]);
   }
   const csv=rows.map(r=>r.map(v=>'"'+String(v||'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
   const blob=new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'});
@@ -1982,10 +2147,18 @@ async function saveFamilyParent(){
 }
 
 async function deleteFamilyParent(p){
-  if(!confirm('删除母账号 '+p.email+'？（不会删除台子号池已有 RT）'))return;
-  await jpost('/api/local/family/parent/delete',{id:p.id});
-  toast('已删除母账号','info');
-  await loadFamilyOverview();
+  openParentConfirmModal({
+    title:'🔒 删除家庭组母账号 — 防误删二次确认',
+    desc:'母账号「'+p.email+'」已启用防误删保护！删除后将移除其家庭组配置与备用队列（不会删除台子号池已有 RT）。请完成下方两步确认。',
+    email:p.email,
+    checkLabel:'第 1 步确认：我已知晓正在删除家庭组母账号，确认解锁删除',
+    btnLabel:'🔒 确认删除家庭组母账号',
+    onConfirm:async(typedEmail)=>{
+      await jpost('/api/local/family/parent/delete',{id:p.id,confirm_parent_delete:true,confirm_email:typedEmail});
+      toast('已通过二次确认删除母账号 '+p.email,'info');
+      await loadFamilyOverview();
+    },
+  });
 }
 
 function openFamilyChildModal(parentId,parentEmail,freeSlots){
