@@ -136,7 +136,8 @@ func (pm *PlatformManager) patrolLoop() {
 			return
 		case <-ticker.C:
 			cfg := pm.vault.GetPlatformConfig()
-			if !cfg.Enabled {
+			bykeyCfg := pm.vault.GetBykeyConfigSecret()
+			if !cfg.Enabled && !bykeyCfg.Enabled {
 				continue
 			}
 			interval := time.Duration(cfg.PatrolIntervalSec) * time.Second
@@ -376,6 +377,7 @@ type parsedRTInput struct {
 	Email        string
 	RefreshToken string
 	Note         string
+	ProxyURL     string
 }
 
 var rtTokenRe = regexp.MustCompile(`1//[A-Za-z0-9_\-\.]+`)
@@ -387,7 +389,7 @@ func parseRTBatchText(rawText, defaultNote string) []parsedRTInput {
 	}
 	seen := map[string]bool{}
 	var out []parsedRTInput
-	addOne := func(email, rt, note string) {
+	addOne := func(email, rt, note, proxyURL string) {
 		rt = strings.TrimSpace(rt)
 		if !strings.HasPrefix(rt, "1//") || len(rt) < 20 || seen[rt] {
 			return
@@ -400,22 +402,34 @@ func parseRTBatchText(rawText, defaultNote string) []parsedRTInput {
 			Email:        strings.ToLower(strings.TrimSpace(email)),
 			RefreshToken: rt,
 			Note:         strings.TrimSpace(note),
+			ProxyURL:     strings.TrimSpace(proxyURL),
 		})
 	}
 
-	// 1) Support direct JSON array or single CLIProxyAPI JSON object!
+	extractJSONObj := func(m map[string]any) {
+		rt, _ := m["refresh_token"].(string)
+		if rt == "" {
+			rt, _ = m["rt"].(string)
+		}
+		em, _ := m["email"].(string)
+		nt, _ := m["note"].(string)
+		px, _ := m["proxy_url"].(string)
+		if px == "" {
+			px, _ = m["proxyUrl"].(string)
+		}
+		if px == "" {
+			px, _ = m["proxy"].(string)
+		}
+		addOne(em, rt, nt, px)
+	}
+
+	// 1) Support direct JSON array or single CLIProxyAPI / agy.bykey.ai JSON object!
 	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
-		var arr []map[string]any
 		if strings.HasPrefix(trimmed, "[") {
+			var arr []map[string]any
 			if json.Unmarshal([]byte(trimmed), &arr) == nil {
 				for _, m := range arr {
-					rt, _ := m["refresh_token"].(string)
-					if rt == "" {
-						rt, _ = m["rt"].(string)
-					}
-					em, _ := m["email"].(string)
-					nt, _ := m["note"].(string)
-					addOne(em, rt, nt)
+					extractJSONObj(m)
 				}
 				if len(out) > 0 {
 					return out
@@ -424,13 +438,7 @@ func parseRTBatchText(rawText, defaultNote string) []parsedRTInput {
 		} else {
 			var obj map[string]any
 			if json.Unmarshal([]byte(trimmed), &obj) == nil {
-				rt, _ := obj["refresh_token"].(string)
-				if rt == "" {
-					rt, _ = obj["rt"].(string)
-				}
-				em, _ := obj["email"].(string)
-				nt, _ := obj["note"].(string)
-				addOne(em, rt, nt)
+				extractJSONObj(obj)
 				if len(out) > 0 {
 					return out
 				}
@@ -438,11 +446,19 @@ func parseRTBatchText(rawText, defaultNote string) []parsedRTInput {
 		}
 	}
 
-	// 2) Line-by-line flexible parser: `1//...`, `email----1//...`, `email|1//...`, `email 1//...`, `email----note----1//...`
+	// 2) Line-by-line parser: NDJSON (`{"email":...,"refresh_token":"1//...","proxy_url":...}`),
+	//    `1//...`, `email----1//...`, `email|1//...`, `email 1//...`, `email----note----1//...`
 	for _, line := range strings.Split(trimmed, "\n") {
 		ln := strings.TrimSpace(line)
 		if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "//") {
 			continue
+		}
+		if strings.HasPrefix(ln, "{") {
+			var obj map[string]any
+			if json.Unmarshal([]byte(strings.TrimSuffix(ln, ",")), &obj) == nil {
+				extractJSONObj(obj)
+				continue
+			}
 		}
 		m := rtTokenRe.FindString(ln)
 		if m == "" {
@@ -451,19 +467,23 @@ func parseRTBatchText(rawText, defaultNote string) []parsedRTInput {
 		rest := strings.TrimSpace(strings.Replace(ln, m, " ", 1))
 		email := ""
 		note := ""
+		proxyURL := ""
 		parts := regexp.MustCompile(`[\s\|,;]+|----+`).Split(rest, -1)
 		for _, p := range parts {
 			p = strings.TrimSpace(strings.Trim(p, `":'`))
 			if p == "" {
 				continue
 			}
-			if email == "" && strings.Contains(p, "@") {
+			lowP := strings.ToLower(p)
+			if proxyURL == "" && (strings.HasPrefix(lowP, "http://") || strings.HasPrefix(lowP, "https://") || strings.HasPrefix(lowP, "socks5://") || strings.HasPrefix(lowP, "socks5h://")) {
+				proxyURL = p
+			} else if email == "" && strings.Contains(p, "@") {
 				email = p
 			} else if note == "" && len(p) <= 60 {
 				note = p
 			}
 		}
-		addOne(email, m, note)
+		addOne(email, m, note, proxyURL)
 	}
 	return out
 }
@@ -1420,7 +1440,7 @@ func (pm *PlatformManager) checkAndMaybeSwapAfterDepletion(acctID string) {
 
 func (pm *PlatformManager) buildPoolStats() map[string]any {
 	list := pm.vault.ListPlatformPool(false)
-	counts := map[string]int{"active": 0, "standby": 0, "cooldown": 0, "exhausted": 0, "disabled": 0, "revoked": 0}
+	counts := map[string]int{"active": 0, "standby": 0, "cooldown": 0, "exhausted": 0, "disabled": 0, "revoked": 0, "kicked": 0}
 	var totalReqs, totalTokens int64
 	for _, a := range list {
 		counts[a.State]++
@@ -1446,7 +1466,8 @@ func (pm *PlatformManager) buildPoolStats() map[string]any {
 		"exhausted":           counts["exhausted"],
 		"disabled":            counts["disabled"],
 		"revoked":             counts["revoked"],
-		"dead":                counts["exhausted"] + counts["disabled"] + counts["revoked"],
+		"kicked":              counts["kicked"],
+		"dead":                counts["exhausted"] + counts["disabled"] + counts["revoked"] + counts["kicked"],
 		"total_requests":      totalReqs,
 		"total_tokens":        totalTokens,
 		"low_stock":           counts["standby"] <= cfg.LowStockThreshold,
@@ -1543,6 +1564,8 @@ func (pm *PlatformManager) HandlePlatformReportDead(w http.ResponseWriter, r *ht
 		st = "exhausted"
 	case "disabled", "banned", "403", "3501":
 		st = "disabled"
+	case "kicked", "kicked_from_family":
+		st = "kicked"
 	case "revoked", "invalid_grant", "401":
 		st = "revoked"
 	default:

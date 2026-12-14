@@ -22,6 +22,8 @@ type FamilyParentView struct {
 	AutoOnboardBykey       bool                      `json:"auto_onboard_bykey"`
 	PreRefreshLeadMinutes  int                       `json:"pre_refresh_lead_minutes"`
 	EffectivePreRefreshMin int                       `json:"effective_pre_refresh_min"`
+	Min5hPctToAutoPush     *float64                  `json:"min_5h_pct_to_auto_push,omitempty"`
+	EffectiveMin5hPct      float64                   `json:"effective_min_5h_pct"`
 	StandbyQueueCount      int                       `json:"standby_queue_count"`
 	StandbyQueuePreview    []FamilyStandbyChildView  `json:"standby_queue_preview,omitempty"`
 	ParentQuota5hPct       *float64                  `json:"parent_quota_5h_pct,omitempty"`
@@ -199,6 +201,10 @@ func (fm *FamilyManager) ComputeParentView(p FamilyParentAccount, allPool []Plat
 	if effLead < 0 {
 		effLead = bykeyCfg.DefaultPreRefreshMin
 	}
+	effMin5h := bykeyCfg.MinRemaining5hToSwap
+	if p.Min5hPctToAutoPush != nil && *p.Min5hPctToAutoPush >= 0 {
+		effMin5h = *p.Min5hPctToAutoPush
+	}
 	var standbyViews []FamilyStandbyChildView
 	for i, sc := range p.StandbyChildQueue {
 		if i >= 20 {
@@ -227,6 +233,8 @@ func (fm *FamilyManager) ComputeParentView(p FamilyParentAccount, allPool []Plat
 		AutoOnboardBykey:       p.AutoOnboardBykey,
 		PreRefreshLeadMinutes:  p.PreRefreshLeadMinutes,
 		EffectivePreRefreshMin: effLead,
+		Min5hPctToAutoPush:     p.Min5hPctToAutoPush,
+		EffectiveMin5hPct:      effMin5h,
 		StandbyQueueCount:      len(p.StandbyChildQueue),
 		StandbyQueuePreview:    standbyViews,
 		ParentQuota5hPct:       p.ParentQuota5hPct,
@@ -510,12 +518,43 @@ func (fm *FamilyManager) AddDisposableChildren(parentID, rawText, note string) A
 	return res
 }
 
-// OnDisposableChildRetired is called automatically whenever a disposable child finishes quota or is banned/disabled.
-// It permanently releases the parent's slot, updates consumed counters, and alerts the operator if more quota remains!
+// OnDisposableChildRetired is called automatically whenever a disposable child finishes quota or is banned/disabled/kicked.
+// It updates consumed counters, immediately triggers anomaly auto-replacement if the child died prematurely
+// while 5H quota >= user's configured threshold, and alerts the operator if more quota remains!
 func (fm *FamilyManager) OnDisposableChildRetired(oldAcct *PlatformPoolAccount, reason string) {
 	if oldAcct == nil || oldAcct.ParentID == "" {
 		return
 	}
+	bykeyCfg := fm.vault.GetBykeyConfigSecret()
+	isAnomaly := oldAcct.State == "disabled" || oldAcct.State == "revoked" || oldAcct.State == "kicked"
+
+	// Check parent BEFORE incrementing cycle count: if child died prematurely due to ban/kick while 5H >= threshold
+	// and standby queue is ready, immediately replace it without losing the slot!
+	if isAnomaly && bykeyCfg.AutoReplaceOnAnomaly {
+		if curP, okP := fm.vault.GetFamilyParent(oldAcct.ParentID); okP && curP != nil && curP.Status == "active" && curP.VerifyStatus != "partial_fail" && len(curP.StandbyChildQueue) > 0 {
+			effMin5h := bykeyCfg.MinRemaining5hToSwap
+			if curP.Min5hPctToAutoPush != nil && *curP.Min5hPctToAutoPush >= 0 {
+				effMin5h = *curP.Min5hPctToAutoPush
+			}
+			rem5h := 100.0
+			if curP.ParentQuota5hPct != nil {
+				rem5h = *curP.ParentQuota5hPct
+			} else if oldAcct.Quota5hPct != nil {
+				rem5h = *oldAcct.Quota5hPct
+			}
+			if rem5h >= effMin5h {
+				repReason := fmt.Sprintf("子号 %s 异常下线（%s）且 5H 剩余 %.1f%% ≥ 设定阈值 %.1f%%", oldAcct.Email, reason, rem5h, effMin5h)
+				pr := fm.PushNextStandbyChild(curP.ID, repReason, "anomaly_auto_replace")
+				if pr.OK {
+					_, _, _ = fm.vault.UpdateFamilyParent(curP.ID, func(p *FamilyParentAccount) {
+						p.TotalRetiredChildren++
+					})
+					return
+				}
+			}
+		}
+	}
+
 	parent, ok, err := fm.vault.UpdateFamilyParent(oldAcct.ParentID, func(p *FamilyParentAccount) {
 		p.CycleRetiredChildren++
 		p.TotalRetiredChildren++
@@ -563,6 +602,7 @@ type FamilyResetCheckResult struct {
 	ResetsFound        int      `json:"resets_found"`
 	AutoVerified       int      `json:"auto_verified"`
 	AnomalyReplaced    int      `json:"anomaly_replaced"`
+	High5hAutoPushed   int      `json:"high_5h_auto_pushed"`
 	PreRefreshOnboard  int      `json:"pre_refresh_onboarded"`
 	ResetParents       []string `json:"reset_parents"`
 	AutoOnboardDetails []string `json:"auto_onboard_details,omitempty"`
@@ -622,11 +662,28 @@ func (fm *FamilyManager) PushNextStandbyChild(parentID, triggerReason, triggerTa
 			return PushStandbyChildResult{OK: false, ParentID: parent.ID, QueueLeft: 0, Error: errMsg}
 		}
 
-		// Verify child liveness BEFORE onboarding (skip banned / kicked / revoked RTs in queue!)
+		// Verify child liveness BEFORE onboarding (skip banned / kicked / revoked / weekly-exhausted RTs in queue!)
 		health := fm.checkChildHealth(cand.RefreshToken, expectedTier)
-		if !health.NetworkErr && (health.LivenessStatus == "banned" || health.LivenessStatus == "kicked_from_family" || health.LivenessStatus == "revoked" || health.LivenessStatus == "validation_required") {
-			skippedMsgs = append(skippedMsgs, fmt.Sprintf("%s(%s)", cand.RTPreview, health.LivenessLabel))
-			continue
+		if !health.NetworkErr {
+			if health.LivenessStatus == "banned" || health.LivenessStatus == "kicked_from_family" || health.LivenessStatus == "revoked" || health.LivenessStatus == "validation_required" || health.LivenessStatus == "exhausted_weekly" {
+				skippedMsgs = append(skippedMsgs, fmt.Sprintf("%s(%s)", cand.RTPreview, health.LivenessLabel))
+				continue
+			}
+			// For non-pre-refresh pushes, also ensure the standby child's own 5H quota meets the configured threshold!
+			if triggerTag != "pre_refresh_auto_onboard" {
+				effMin5h := bykeyCfg.MinRemaining5hToSwap
+				if parent.Min5hPctToAutoPush != nil && *parent.Min5hPctToAutoPush >= 0 {
+					effMin5h = *parent.Min5hPctToAutoPush
+				}
+				if health.LivenessStatus == "exhausted_5h" {
+					skippedMsgs = append(skippedMsgs, fmt.Sprintf("%s(5H已耗尽)", cand.RTPreview))
+					continue
+				}
+				if health.Quota5hPct != nil && effMin5h > 0 && *health.Quota5hPct < effMin5h {
+					skippedMsgs = append(skippedMsgs, fmt.Sprintf("%s(5H %.1f%% < %.1f%%)", cand.RTPreview, *health.Quota5hPct, effMin5h))
+					continue
+				}
+			}
 		}
 
 		em := strings.ToLower(strings.TrimSpace(health.Email))
@@ -854,7 +911,8 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 		}
 
 		// 3) TRIGGER A: Mid-cycle anomaly replacement (active child banned/disabled OR kicked from family
-		//    WHILE 5H quota has NOT been eaten full yet -> auto-push next standby child!)
+		//    WHILE 5H quota >= user's configured threshold -> auto-push next standby child!)
+		pushedThisParent := false
 		if bykeyCfg.AutoReplaceOnAnomaly && len(latestParent.StandbyChildQueue) > 0 && (fm.healthCheckHook != nil || fm.bykey != nil) {
 			expectedTier := latestParent.TierLabel
 			if expectedTier == "" {
@@ -862,7 +920,8 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 			}
 			poolList := fm.vault.ListPlatformPool(true)
 			for _, ch := range poolList {
-				if ch.ParentID != latestParent.ID || ch.State != "active" || ch.RefreshToken == "" {
+				isRunningChild := ch.State == "active" || (ch.State == "standby" && ch.BykeyAccountID != "")
+				if ch.ParentID != latestParent.ID || !isRunningChild || ch.RefreshToken == "" {
 					continue
 				}
 				// Check both local 4-D liveness (TOS ban / kicked from family / revoked) and optional remote Bykey status
@@ -881,7 +940,7 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 						anomalyState = "revoked"
 						anomalyReason = "子账号 RT 已吊销（" + h.LivenessDetail + "）"
 					}
-					// Also update live child metrics when healthy
+					// Also update live child metrics when healthy (and mirror 5H quota onto parent when parent has no ParentRT)
 					if anomalyState == "" {
 						_, _, _ = fm.vault.UpdatePlatformPoolAccount(ch.ID, func(a *PlatformPoolAccount) {
 							a.LivenessStatus = h.LivenessStatus
@@ -905,6 +964,16 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 							}
 							a.LastCheckAt = now.Format(time.RFC3339)
 						})
+						if latestParent.ParentRT == "" && (h.Quota5hPct != nil || h.Quota5hResetAt != "") {
+							_, _, _ = fm.vault.UpdateFamilyParent(latestParent.ID, func(cur *FamilyParentAccount) {
+								if h.Quota5hPct != nil {
+									cur.ParentQuota5hPct = h.Quota5hPct
+								}
+								if h.Quota5hResetAt != "" {
+									cur.Next5hResetAt = h.Quota5hResetAt
+								}
+							})
+						}
 					}
 				}
 				if anomalyState == "" && ch.BykeyAccountID != "" && fm.bykey != nil && bykeyCfg.Enabled {
@@ -918,7 +987,11 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 					continue
 				}
 
-				// Determine whether 5H quota has NOT been eaten full yet!
+				// Determine whether 5H quota is >= user's configurable threshold!
+				effMin5h := bykeyCfg.MinRemaining5hToSwap
+				if latestParent.Min5hPctToAutoPush != nil && *latestParent.Min5hPctToAutoPush >= 0 {
+					effMin5h = *latestParent.Min5hPctToAutoPush
+				}
 				rem5h := 100.0
 				if latestParent.ParentQuota5hPct != nil {
 					rem5h = *latestParent.ParentQuota5hPct
@@ -933,10 +1006,11 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 					a.LastError = anomalyReason
 					a.RetiredAt = now.Format(time.RFC3339)
 				})
-				if rem5h > bykeyCfg.MinRemaining5hToSwap {
-					reason := fmt.Sprintf("子号 %s %s 且本轮 5H 额度尚未吃满（剩 %.1f%% > %.1f%%）", ch.Email, anomalyReason, rem5h, bykeyCfg.MinRemaining5hToSwap)
+				if rem5h >= effMin5h {
+					reason := fmt.Sprintf("子号 %s %s 且 5H 剩余 %.1f%% ≥ 设定阈值 %.1f%%", ch.Email, anomalyReason, rem5h, effMin5h)
 					pr := fm.PushNextStandbyChild(latestParent.ID, reason, "anomaly_auto_replace")
 					if pr.OK {
+						pushedThisParent = true
 						out.AnomalyReplaced++
 						out.AutoOnboardDetails = append(out.AutoOnboardDetails, pr.Message)
 					}
@@ -946,14 +1020,48 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 						ParentEmail: latestParent.Email,
 						AlertType:   "child_disposed",
 						Severity:    "info",
-						Title:       fmt.Sprintf("子号 %s 异常下线（本轮 5H 额度已吃满 %.1f%%，等待下轮刷新）", ch.Email, 100-rem5h),
+						Title:       fmt.Sprintf("子号 %s 异常下线（5H 剩余 %.1f%% < 阈值 %.1f%%，不浪费新子号）", ch.Email, rem5h, effMin5h),
 						Message:     anomalyReason,
 					})
 				}
 			}
 		}
 
-		// 4) TRIGGER B: Pre-refresh countdown auto-onboard!
+		// 3.5) TRIGGER B (High 5H Quota Proactive Auto-Push):
+		//      When parent has NO running child, standby queue is non-empty, verify != partial_fail/pending_verify,
+		//      AND parent's live 5H quota >= user's configurable threshold (e.g. >= 30% / 50% / 80%),
+		//      automatically draw the next healthy standby child RT and push it!
+		latestParent, okP = fm.vault.GetFamilyParent(p.ID)
+		if !pushedThisParent && okP && latestParent != nil && bykeyCfg.AutoPushOnHigh5h && len(latestParent.StandbyChildQueue) > 0 && latestParent.VerifyStatus != "partial_fail" && latestParent.VerifyStatus != "pending_verify" && latestParent.ParentQuota5hPct != nil {
+			effMin5h := bykeyCfg.MinRemaining5hToSwap
+			if latestParent.Min5hPctToAutoPush != nil && *latestParent.Min5hPctToAutoPush >= 0 {
+				effMin5h = *latestParent.Min5hPctToAutoPush
+			}
+			cycleKey := latestParent.Next5hResetAt
+			if cycleKey == "" {
+				cycleKey = now.Format("2006-01-02T15")
+			}
+			hasRunningChild := false
+			for _, ch := range fm.vault.ListPlatformPool(false) {
+				if ch.ParentID == latestParent.ID && (ch.State == "active" || ch.State == "standby") {
+					hasRunningChild = true
+					break
+				}
+			}
+			if !hasRunningChild && *latestParent.ParentQuota5hPct >= effMin5h && latestParent.LastHigh5hPushCycleKey != cycleKey {
+				reason := fmt.Sprintf("母号 5H 额度 %.1f%% ≥ 设定自动上号阈值 %.1f%%（当前空闲）", *latestParent.ParentQuota5hPct, effMin5h)
+				pr := fm.PushNextStandbyChild(latestParent.ID, reason, "high_5h_auto_push")
+				if pr.OK {
+					_, _, _ = fm.vault.UpdateFamilyParent(latestParent.ID, func(cur *FamilyParentAccount) {
+						cur.LastHigh5hPushCycleKey = cycleKey
+					})
+					out.High5hAutoPushed++
+					out.AutoOnboardDetails = append(out.AutoOnboardDetails, pr.Message)
+				}
+			}
+		}
+
+		// 4) TRIGGER C: Pre-refresh countdown auto-onboard!
 		//    When parent's 5H reset remaining minutes <= PreRefreshLeadMinutes (e.g., <= 10 min),
 		//    automatically onboard the next healthy standby child RT (strictly ONCE per reset cycle)!
 		latestParent, okP = fm.vault.GetFamilyParent(p.ID)

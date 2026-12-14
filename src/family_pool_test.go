@@ -368,3 +368,136 @@ func TestFamilyMidCycleAnomalyAndPreRefreshAutoOnboard(t *testing.T) {
 		t.Fatalf("expected banned for 403 TOS_VIOLATION, got %q", o)
 	}
 }
+
+func TestConfigurable5hThresholdHigh5hProactivePushAndBugRegressions(t *testing.T) {
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "v111_threshold.dpapi"))
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+	en, autoRep, autoHigh := true, true, true
+	globalMin5h := 20.0
+	lead := 0
+	_, err = v.SaveBykeyConfig(BykeyConfigPatch{
+		Enabled:              &en,
+		AutoReplaceOnAnomaly: &autoRep,
+		AutoPushOnHigh5h:     &autoHigh,
+		DefaultPreRefreshMin: &lead,
+		MinRemaining5hToSwap: &globalMin5h,
+	})
+	if err != nil {
+		t.Fatalf("SaveBykeyConfig: %v", err)
+	}
+
+	pm := newPlatformManager(v, "")
+	bc := newBykeyClient(v, "")
+	var pushed []string
+	bc.submitHook = func(email, rt, proxyURL string) BykeySubmitResult {
+		pushed = append(pushed, email+"|"+rt)
+		return BykeySubmitResult{OK: true, JobID: "job_" + email, AccountID: "acct_" + email, Email: email, State: "completed"}
+	}
+	fm := newFamilyManager(v, pm, bc, "")
+
+	// 1) Custom per-parent 5H threshold = 40% (overrides global 20%!)
+	custom40 := 40.0
+	pv, err := fm.SaveParent(FamilyParentAccount{
+		Email:                 "custom40@gmail.com",
+		TierLabel:             "g1-ultra-tier",
+		MaxChildren:           5,
+		AutoOnboardBykey:      true,
+		PreRefreshLeadMinutes: 0,
+		Min5hPctToAutoPush:    &custom40,
+		Next5hResetAt:         time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("SaveParent: %v", err)
+	}
+	if pv.EffectiveMin5hPct != 40.0 {
+		t.Fatalf("expected EffectiveMin5hPct=40.0, got %.1f", pv.EffectiveMin5hPct)
+	}
+
+	// Subcase A: Parent 5H = 25% (< custom 40%!) -> banned child MUST NOT waste a standby child!
+	p25 := 25.0
+	_, _, _ = v.UpdateFamilyParent(pv.ID, func(p *FamilyParentAccount) { p.ParentQuota5hPct = &p25 })
+	cLow, _, _ := v.UpsertPlatformPoolAccount(PlatformPoolAccount{
+		ParentID: pv.ID, Disposable: true, Email: "c_low@gmail.com", RefreshToken: "1//c_low", State: "active", Quota5hPct: &p25,
+	})
+	_, _, _ = v.EnqueueFamilyStandbyChildren(pv.ID, []FamilyStandbyChild{
+		{Email: "sb_low5h@gmail.com", RefreshToken: "1//sb_low5h"},
+		{Email: "sb_healthy@gmail.com", RefreshToken: "1//sb_healthy"},
+		{Email: "sb_high5h@gmail.com", RefreshToken: "1//sb_high5h"},
+		{Email: "sb_patrol@gmail.com", RefreshToken: "1//sb_patrol"},
+	})
+	fm.healthCheckHook = func(rt, _ string) AccountHealthSnapshot {
+		switch rt {
+		case "1//c_low":
+			return AccountHealthSnapshot{OK: true, Email: "c_low@gmail.com", LivenessStatus: "kicked_from_family", LivenessLabel: "已踢出家庭组"}
+		case "1//sb_low5h":
+			q := 15.0
+			return AccountHealthSnapshot{OK: true, Email: "sb_low5h@gmail.com", LivenessStatus: "alive", Quota5hPct: &q}
+		case "1//sb_healthy":
+			q := 90.0
+			return AccountHealthSnapshot{OK: true, Email: "sb_healthy@gmail.com", LivenessStatus: "alive", Quota5hPct: &q}
+		case "1//sb_high5h":
+			q := 85.0
+			return AccountHealthSnapshot{OK: true, Email: "sb_high5h@gmail.com", LivenessStatus: "alive", Quota5hPct: &q}
+		default:
+			q := 95.0
+			return AccountHealthSnapshot{OK: true, Email: "sb_patrol@gmail.com", LivenessStatus: "alive", Quota5hPct: &q}
+		}
+	}
+
+	chkLow := fm.CheckResetsNow()
+	if chkLow.AnomalyReplaced != 0 || chkLow.High5hAutoPushed != 0 || len(pushed) != 0 {
+		t.Fatalf("25%% < 40%% MUST block both anomaly replace and high-5h push! chk=%+v pushed=%v", chkLow, pushed)
+	}
+	// Verify c_low became state="kicked", counted in stats["kicked"] & stats["dead"], and purged by PurgeDeadPlatformPool!
+	stAfterKick := pm.buildPoolStats()
+	if stAfterKick["kicked"] != 1 || stAfterKick["dead"] != 1 {
+		t.Fatalf("expected kicked=1 & dead=1 in buildPoolStats, got %+v", stAfterKick)
+	}
+	if cLow.ID == "" {
+		t.Fatalf("unexpected empty cLow.ID")
+	}
+	purged, err := v.PurgeDeadPlatformPool()
+	if err != nil || purged != 1 {
+		t.Fatalf("expected PurgeDeadPlatformPool to remove kicked child (1), got removed=%d err=%v", purged, err)
+	}
+
+	// Subcase B: Parent now idle with 5H = 85% (>= custom 40%!) -> Trigger B (AutoPushOnHigh5h) MUST skip sb_low5h (15% < 40%) and push sb_healthy (90% >= 40%)!
+	p85 := 85.0
+	_, _, _ = v.UpdateFamilyParent(pv.ID, func(p *FamilyParentAccount) { p.ParentQuota5hPct = &p85 })
+	chkHigh := fm.CheckResetsNow()
+	if chkHigh.High5hAutoPushed != 1 || len(pushed) != 1 || pushed[0] != "sb_healthy@gmail.com|1//sb_healthy" {
+		t.Fatalf("expected High5hAutoPushed=1 skipping sb_low5h -> sb_healthy, got chk=%+v pushed=%v", chkHigh, pushed)
+	}
+	// Idempotency in same 5H cycle: re-running MUST NOT push again!
+	chkHigh2 := fm.CheckResetsNow()
+	if chkHigh2.High5hAutoPushed != 0 || len(pushed) != 1 {
+		t.Fatalf("high-5h push MUST be idempotent per cycle! chk2=%+v pushed=%v", chkHigh2, pushed)
+	}
+
+	// Subcase C (Bug #1 Regression): PatrolNow / RetireAndSwap retiring active child as "disabled" MUST immediately invoke OnDisposableChildRetired and push next healthy standby RT!
+	activeChild, ok := v.FindPlatformPoolByMatch("", "sb_healthy@gmail.com", "")
+	if !ok {
+		t.Fatalf("expected sb_healthy in pool")
+	}
+	_, _, _, err = pm.RetireAndSwap(activeChild.ID, "disabled", "PatrolNow 403 banned", "")
+	if err != nil {
+		t.Fatalf("RetireAndSwap: %v", err)
+	}
+	if len(pushed) != 2 || pushed[1] != "sb_high5h@gmail.com|1//sb_high5h" {
+		t.Fatalf("Bug #1 regression: RetireAndSwap MUST trigger OnDisposableChildRetired immediate anomaly replace! pushed=%v", pushed)
+	}
+
+	// Subcase D (Bug #3 Regression): parseRTBatchText preserves per-row proxy_url in both NDJSON and JSON array!
+	ndjson := "{\"email\":\"nd1@gmail.com\",\"refresh_token\":\"1//0gND1_TEST_REFRESH_TOKEN_0001\",\"proxy_url\":\"socks5://10.0.0.1:1080\"}\n{\"email\":\"nd2@gmail.com\",\"refresh_token\":\"1//0gND2_TEST_REFRESH_TOKEN_0002\"}"
+	parsed := parseRTBatchText(ndjson, "")
+	if len(parsed) != 2 || parsed[0].ProxyURL != "socks5://10.0.0.1:1080" || parsed[1].ProxyURL != "" {
+		t.Fatalf("NDJSON per-row proxy_url parsing failed: %+v", parsed)
+	}
+	arrJSON := `[{"email":"arr1@gmail.com","refresh_token":"1//0gARR1_TEST_REFRESH_TOKEN_001","proxy_url":"http://u:p@1.2.3.4:8080"}]`
+	parsedArr := parseRTBatchText(arrJSON, "")
+	if len(parsedArr) != 1 || parsedArr[0].ProxyURL != "http://u:p@1.2.3.4:8080" {
+		t.Fatalf("JSON array per-row proxy_url parsing failed: %+v", parsedArr)
+	}
+}

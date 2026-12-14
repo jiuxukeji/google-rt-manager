@@ -1099,7 +1099,7 @@ function setPlatformFilter(v){
   renderPlatformTable();
 }
 
-function renderQuotaCell(pct,resetIso){
+function renderQuotaCell(pct,resetIso,remainMin){
   const wrap=el('div','qbar-wrap');
   if(pct==null||isNaN(Number(pct))){
     wrap.appendChild(el('span','hint','-'));
@@ -1108,7 +1108,8 @@ function renderQuotaCell(pct,resetIso){
   const p=Math.max(0,Math.min(100,Number(pct)));
   const top=el('div','qbar-top');
   top.appendChild(el('span',null,p.toFixed(1)+'%'));
-  if(resetIso)top.appendChild(el('span',null,fmtTime(resetIso)));
+  if(remainMin!=null&&!isNaN(Number(remainMin)))top.appendChild(el('span','mono','⏱ '+fmtRemainMin(remainMin)));
+  else if(resetIso)top.appendChild(el('span',null,fmtTime(resetIso)));
   wrap.appendChild(top);
   const bar=el('div','qbar');
   const fill=el('div','qbar-fill'+(p<=10?' crit':(p<=30?' warn':'')));
@@ -1184,7 +1185,7 @@ async function loadPlatformState(){
 function renderPlatformTable(){
   const wrap=$('#plTableWrap');if(!wrap||!STATE.platform)return;
   const all=(STATE.platform.pool||[]).slice();
-  const order={active:0,standby:1,cooldown:2,exhausted:3,disabled:4,revoked:5};
+  const order={active:0,standby:1,cooldown:2,exhausted:3,disabled:4,kicked:5,revoked:6};
   all.sort((a,b)=>{
     const oa=order[a.state]??9, ob=order[b.state]??9;
     if(oa!==ob)return oa-ob;
@@ -1194,7 +1195,7 @@ function renderPlatformTable(){
   const f=STATE.plFilter||'ALL';
   const list=all.filter(a=>{
     if(f==='ALL')return true;
-    if(f==='dead')return a.state==='exhausted'||a.state==='disabled'||a.state==='revoked';
+    if(f==='dead')return a.state==='exhausted'||a.state==='disabled'||a.state==='kicked'||a.state==='revoked';
     return a.state===f;
   });
   if($('#plPoolCount'))$('#plPoolCount').textContent='共 '+all.length+' 个（当前显示 '+list.length+' 个）';
@@ -1207,8 +1208,8 @@ function renderPlatformTable(){
   const tbl=el('table');
   tbl.innerHTML='<thead><tr><th>槽位</th><th>邮箱 / 档位</th><th>5h 剩余额度</th><th>周剩余额度</th><th>状态</th><th>转发统计</th><th>最近信息</th><th style="text-align:right">操作</th></tr></thead>';
   const tb=el('tbody');
-  const stLbl={active:'在役上线',standby:'热备待命',cooldown:'5h 冷却中',exhausted:'周额度跑完',disabled:'已禁用/受限',revoked:'封号/吊销'};
-  const stCls={active:'valid',standby:'standby',cooldown:'cooldown',exhausted:'exhausted',disabled:'disabled',revoked:'revoked'};
+  const stLbl={active:'在役上线',standby:'热备待命',cooldown:'5h 冷却中',exhausted:'周额度跑完',disabled:'已禁用/受限',kicked:'已踢出家庭组',revoked:'封号/吊销'};
+  const stCls={active:'valid',standby:'standby',cooldown:'cooldown',exhausted:'exhausted',disabled:'disabled',kicked:'revoked',revoked:'revoked'};
   for(const a of list){
     const tr=el('tr');
     const tdSlot=el('td');
@@ -1222,7 +1223,7 @@ function renderPlatformTable(){
     tdEm.appendChild(el('div','hint mono',(a.tier||'未识别档位')+' · '+a.rt_preview+(a.note?(' · '+a.note):'')));
     tr.appendChild(tdEm);
 
-    const td5=el('td');td5.appendChild(renderQuotaCell(a.quota_5h_pct,a.quota_5h_reset));tr.appendChild(td5);
+    const td5=el('td');td5.appendChild(renderQuotaCell(a.quota_5h_pct,a.quota_5h_reset,a.quota_5h_remain_min));tr.appendChild(td5);
     const tdW=el('td');tdW.appendChild(renderQuotaCell(a.quota_weekly_pct,a.quota_weekly_reset));tr.appendChild(tdW);
 
     const tdSt=el('td');
@@ -1277,7 +1278,8 @@ function renderPlatformEvents(){
   const map={
     swap:['自动秒补','valid'],manual_swap:['手动换号','acc'],activate:['自动上线','valid'],
     onboard:['批量入池','standby'],recovered:['冷却回池','valid'],cooldown:['5h 冷却','cooldown'],
-    exhausted:['周额度耗尽','exhausted'],disabled:['禁用淘汰','disabled'],revoked:['封号吊销','revoked'],low_stock:['低库存告警','revoked'],
+    exhausted:['周额度耗尽','exhausted'],disabled:['禁用淘汰','disabled'],kicked:['已踢出家庭组','revoked'],revoked:['封号吊销','revoked'],low_stock:['低库存告警','revoked'],
+    anomaly_auto_replace:['异常自动补号','valid'],high_5h_auto_push:['高5H自动推号','valid'],pre_refresh_auto_onboard:['提前自动上号','valid'],manual_bykey_push:['手动推号','acc'],
   };
   for(const ev of evs.slice(0,50)){
     const row=el('div','ev-row');
@@ -1480,10 +1482,11 @@ function renderBykeyConfig(c){
   if($('#bkBaseUrl'))$('#bkBaseUrl').value=c.base_url||'https://agy.bykey.ai';
   if($('#bkUser'))$('#bkUser').value=c.username||'';
   if($('#bkPreMin'))$('#bkPreMin').value=String(c.default_pre_refresh_min!=null?c.default_pre_refresh_min:10);
-  if($('#bkMin5h'))$('#bkMin5h').value=String(c.min_remaining_5h_to_swap!=null?c.min_remaining_5h_to_swap:5);
+  if($('#bkMin5h'))$('#bkMin5h').value=String(c.min_remaining_5h_to_swap!=null?c.min_remaining_5h_to_swap:20);
   if($('#bkProxy'))$('#bkProxy').value=c.default_proxy_url||'';
   if($('#bkEnabled'))$('#bkEnabled').checked=Boolean(c.enabled);
   if($('#bkAutoReplace'))$('#bkAutoReplace').checked=Boolean(c.auto_replace_on_anomaly);
+  if($('#bkAutoPushHigh5h'))$('#bkAutoPushHigh5h').checked=c.auto_push_on_high_5h!==false;
   if($('#bkAutoClaim'))$('#bkAutoClaim').checked=Boolean(c.auto_claim_quota);
   const sel=$('#bkBatchSelect');
   if(sel&&c.batch_id&&![...sel.options].some(o=>o.value===c.batch_id)){
@@ -1492,7 +1495,7 @@ function renderBykeyConfig(c){
   if(sel&&c.batch_id)sel.value=c.batch_id;
   if($('#bkStatusHint')){
     $('#bkStatusHint').textContent=c.configured
-      ?((c.enabled?'✓ 已启用 · ':'已配置(未启用) · ')+c.username+' · 提前 '+c.default_pre_refresh_min+' 分钟上子号'+(c.batch_label?(' · '+c.batch_label):''))
+      ?((c.enabled?'✓ 已启用 · ':'已配置(未启用) · ')+c.username+' · 5H ≥ '+(c.min_remaining_5h_to_swap??20)+'% 自动抽健康RT上号 · 提前 '+c.default_pre_refresh_min+' 分'+(c.batch_label?(' · '+c.batch_label):''))
       :'尚未配置 agy.bykey.ai 账号（可仅用「批量 JSON 导出」）';
   }
 }
@@ -1510,8 +1513,9 @@ async function saveBykeyConfig(){
       default_proxy_url:($('#bkProxy')?.value||'').trim(),
       auto_claim_quota:Boolean($('#bkAutoClaim')?.checked),
       auto_replace_on_anomaly:Boolean($('#bkAutoReplace')?.checked),
+      auto_push_on_high_5h:Boolean($('#bkAutoPushHigh5h')?.checked),
       default_pre_refresh_min:Number($('#bkPreMin')?.value||10),
-      min_remaining_5h_to_swap:Number($('#bkMin5h')?.value||5),
+      min_remaining_5h_to_swap:Number($('#bkMin5h')?.value||20),
     };
     if(picked){
       patch.template_key=picked.template_key;
@@ -1582,7 +1586,7 @@ async function runBykeyBatch(dryRun){
 function openFamilyStandbyModal(p){
   $('#famStandbyParentId').value=p.id;
   $('#famStandbyTitle').textContent='母号 '+p.email+' 备用子号 RT 队列（'+p.standby_queue_count+' 条待命）';
-  $('#famStandbyHint').textContent='触发「子号禁用/被踢且未吃满 5H」或「剩余 '+p.effective_pre_refresh_min+' 分钟刷新 5H」时，将自动按序抽取下方健康 RT 上号。';
+  $('#famStandbyHint').textContent='触发「5H 额度 ≥ '+Math.round(p.effective_min_5h_pct??20)+'% 自动抽健康 RT 推号（异常补号/空闲推号）」或「剩余 '+p.effective_pre_refresh_min+' 分钟刷新 5H」时，将自动按序跳过死号并推送下一条健康 RT。';
   const pv=$('#famStandbyPreview');
   const items=p.standby_queue_preview||[];
   pv.innerHTML=items.length
@@ -1703,6 +1707,7 @@ function renderFamilyParents(parents){
     if(p.next_5h_remain_min!=null)metaBits.push('⏱ 5H刷新倒计时: 剩 '+fmtRemainMin(p.next_5h_remain_min));
     else if(p.next_5h_reset_at)metaBits.push('5h重置 '+fmtTime(p.next_5h_reset_at));
     if(p.next_weekly_reset_at)metaBits.push('周刷新 '+fmtTime(p.next_weekly_reset_at));
+    if(p.effective_min_5h_pct!=null)metaBits.push('5H ≥ '+Number(p.effective_min_5h_pct).toFixed(0)+'% 自动抽健康RT上号');
     if(p.effective_pre_refresh_min>0)metaBits.push('提前 '+p.effective_pre_refresh_min+' 分钟自动上子号');
     if(p.auto_onboard_bykey)metaBits.push('自动推 agy.bykey.ai');
     if(p.note)metaBits.push('备注：'+p.note);
@@ -1768,6 +1773,11 @@ function renderFamilyParents(parents){
     bVer.onclick=()=>openFamilyVerifyModal(p.id,p.email);
     leftOps.appendChild(bVer);
 
+    const bEdit=el('button','sm','⚙ 改规则');
+    bEdit.title='回填该母账号的 5H 阈值、提前上号分钟数与开关到上方表单进行修改';
+    bEdit.onclick=()=>editFamilyParent(p);
+    leftOps.appendChild(bEdit);
+
     const bRst=el('button','sm','⏰ 标记周刷新');
     bRst.title='手动触发周额度刷新提醒（进入待验全 29 模型状态）';
     bRst.onclick=()=>triggerParentReset(p,'weekly');
@@ -1784,12 +1794,27 @@ function renderFamilyParents(parents){
   box.appendChild(grid);
 }
 
+function editFamilyParent(p){
+  if($('#famEmail'))$('#famEmail').value=p.email||'';
+  if($('#famTier'))$('#famTier').value=p.tier_label||'';
+  if($('#famMaxChildren'))$('#famMaxChildren').value=String(p.max_children||5);
+  if($('#famParentRT'))$('#famParentRT').value='';
+  if($('#famPreMin'))$('#famPreMin').value=String(p.pre_refresh_lead_minutes!=null?p.pre_refresh_lead_minutes:-1);
+  if($('#famMin5hPct'))$('#famMin5hPct').value=String(p.min_5h_pct_to_auto_push!=null?p.min_5h_pct_to_auto_push:-1);
+  if($('#famNote'))$('#famNote').value=p.note||'';
+  if($('#famAutoVerify'))$('#famAutoVerify').checked=Boolean(p.auto_verify_on_reset);
+  if($('#famAutoBykey'))$('#famAutoBykey').checked=Boolean(p.auto_onboard_bykey);
+  $('#famEmail')?.scrollIntoView({behavior:'smooth',block:'center'});
+  toast('已加载母号 '+p.email+' 当前规则，修改后点「+ 添加 / 更新母账号」保存（RT 留空保持不变）','info');
+}
+
 async function saveFamilyParent(){
   const email=($('#famEmail')?.value||'').trim();
   if(!email||!email.includes('@')){toast('请输入有效的母账号邮箱','err');return;}
   const b=$('#btnFamAddParent');b.disabled=true;b.textContent='保存中…';
   try{
-    const d=await jpost('/api/local/family/parent',{
+    const min5hRaw=Number($('#famMin5hPct')?.value??-1);
+    const payload={
       email,
       tier_label:($('#famTier')?.value||'').trim(),
       max_children:Number($('#famMaxChildren')?.value||5),
@@ -1798,10 +1823,14 @@ async function saveFamilyParent(){
       auto_verify_on_reset:Boolean($('#famAutoVerify')?.checked),
       auto_onboard_bykey:Boolean($('#famAutoBykey')?.checked),
       pre_refresh_lead_minutes:Number($('#famPreMin')?.value??-1),
-    });
+      min_5h_pct_to_auto_push:isNaN(min5hRaw)?-1:min5hRaw,
+    };
+    const d=await jpost('/api/local/family/parent',payload);
     if(!d.ok)throw new Error(d.error||'保存失败');
     $('#famEmail').value='';$('#famParentRT').value='';$('#famNote').value='';
-    toast('母账号 '+d.parent.email+' 已保存（当前空位 '+d.parent.free_child_slots+'/'+d.parent.max_children+'）','ok');
+    if($('#famPreMin'))$('#famPreMin').value='-1';
+    if($('#famMin5hPct'))$('#famMin5hPct').value='-1';
+    toast('母账号 '+d.parent.email+' 已保存（5H ≥ '+Math.round(d.parent.effective_min_5h_pct??20)+'% 自动上号 · 空位 '+d.parent.free_child_slots+'/'+d.parent.max_children+'）','ok');
     await loadFamilyOverview();
   }catch(e){toast(e.message,'err');}
   b.disabled=false;b.textContent='+ 添加 / 更新母账号';
@@ -1874,7 +1903,7 @@ async function checkFamilyResets(){
   const b=$('#btnFamCheckResets');b.disabled=true;b.textContent='巡检中…';
   try{
     const d=await jpost('/api/local/family/check-resets',{});
-    toast('已巡检 '+d.checked+' 个母号 · 重置 '+d.resets_found+' · 异常补号 '+(d.anomaly_replaced||0)+' · 提前上号 '+(d.pre_refresh_onboarded||0)+(d.auto_verified?(' · 自动验模 '+d.auto_verified):''),'ok');
+    toast('已巡检 '+d.checked+' 个母号 · 重置 '+d.resets_found+' · 异常补号 '+(d.anomaly_replaced||0)+' · 高5H推号 '+(d.high_5h_auto_pushed||0)+' · 提前上号 '+(d.pre_refresh_onboarded||0)+(d.auto_verified?(' · 自动验模 '+d.auto_verified):''),'ok');
     await Promise.all([loadFamilyOverview(),loadPlatformState()]);
   }catch(e){toast(e.message,'err');}
   b.disabled=false;b.textContent='🔄 巡检存活 / 重置 / 自动补号';

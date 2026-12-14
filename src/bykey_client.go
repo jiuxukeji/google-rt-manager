@@ -30,8 +30,9 @@ type BykeyPlatformConfig struct {
 	DefaultProxyURL      string  `json:"default_proxy_url,omitempty"`
 	AutoClaimQuota       bool    `json:"auto_claim_quota"`
 	AutoReplaceOnAnomaly bool    `json:"auto_replace_on_anomaly"`
+	AutoPushOnHigh5h     bool    `json:"auto_push_on_high_5h"`    // proactively push next healthy child when idle & 5h quota >= threshold
 	DefaultPreRefreshMin int     `json:"default_pre_refresh_min"` // 0 = disabled, >0 = auto-onboard when 5h reset <= N minutes
-	MinRemaining5hToSwap float64 `json:"min_remaining_5h_to_swap"`
+	MinRemaining5hToSwap float64 `json:"min_remaining_5h_to_swap"` // configurable 5H quota threshold (%) for auto-push (e.g. 20%, 50%, 80%)
 	UpdatedAt            string  `json:"updated_at,omitempty"`
 }
 
@@ -49,6 +50,7 @@ type BykeyPlatformConfigView struct {
 	DefaultProxyURL      string  `json:"default_proxy_url,omitempty"`
 	AutoClaimQuota       bool    `json:"auto_claim_quota"`
 	AutoReplaceOnAnomaly bool    `json:"auto_replace_on_anomaly"`
+	AutoPushOnHigh5h     bool    `json:"auto_push_on_high_5h"`
 	DefaultPreRefreshMin int     `json:"default_pre_refresh_min"`
 	MinRemaining5hToSwap float64 `json:"min_remaining_5h_to_swap"`
 	UpdatedAt            string  `json:"updated_at,omitempty"`
@@ -108,8 +110,9 @@ func defaultBykeyConfig() BykeyPlatformConfig {
 		BaseURL:              "https://agy.bykey.ai",
 		AutoClaimQuota:       true,
 		AutoReplaceOnAnomaly: true,
+		AutoPushOnHigh5h:     true,
 		DefaultPreRefreshMin: 10,
-		MinRemaining5hToSwap: 5.0,
+		MinRemaining5hToSwap: 20.0,
 	}
 }
 
@@ -124,8 +127,11 @@ func normalizeBykeyConfig(c *BykeyPlatformConfig) {
 	if c.DefaultPreRefreshMin > 290 {
 		c.DefaultPreRefreshMin = 290
 	}
-	if c.MinRemaining5hToSwap <= 0 || c.MinRemaining5hToSwap > 95 {
-		c.MinRemaining5hToSwap = 5.0
+	if c.MinRemaining5hToSwap <= 0 {
+		c.MinRemaining5hToSwap = 20.0
+	}
+	if c.MinRemaining5hToSwap > 100 {
+		c.MinRemaining5hToSwap = 100.0
 	}
 }
 

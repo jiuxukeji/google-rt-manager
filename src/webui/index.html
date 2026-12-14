@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.0 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.1 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -457,9 +457,9 @@
                 <input id="bkPreMin" type="number" min="0" max="290" value="10" placeholder="例如 10（0=关闭）">
               </div>
               <div class="field" style="margin-bottom:0">
-                <label for="bkMin5h">判定「未吃满 5H」剩余阈值（%）/ 默认代理（选填）</label>
+                <label for="bkMin5h">5H 额度高于多少 (%) 自动抽取下一条健康 RT 推送上号 / 默认代理</label>
                 <div class="actions">
-                  <input id="bkMin5h" type="number" min="1" max="95" value="5" style="width:76px" title="剩余 5H 额度高于该百分比视为未吃满，子号禁用/被踢将自动补下一个子号">
+                  <input id="bkMin5h" type="number" min="1" max="100" value="20" style="width:76px" title="自定义 5H 额度阈值（1~100%）：当 5H 剩余额度 ≥ 该值时自动抽取下一条健康 RT 推送上号（异常补号 & 空闲自动上号共用）">
                   <input id="bkProxy" class="mono" autocomplete="off" placeholder="默认代理（留空随机分配）" style="flex:1">
                 </div>
               </div>
@@ -469,7 +469,10 @@
                 <input type="checkbox" id="bkEnabled" style="width:auto;margin:0"> 启用自动推号至 agy.bykey.ai（/open/v1/intake/jobs）
               </label>
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#fcd34d;cursor:pointer">
-                <input type="checkbox" id="bkAutoReplace" checked style="width:auto;margin:0"> 子号被禁用 / 踢出家庭组且未吃满 5H 额度 → 自动补下一个备用子号
+                <input type="checkbox" id="bkAutoReplace" checked style="width:auto;margin:0"> 子号禁用/被踢且 5H ≥ 设定阈值 → 自动抽下条健康 RT 补号
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#7dd3fc;cursor:pointer">
+                <input type="checkbox" id="bkAutoPushHigh5h" checked style="width:auto;margin:0"> 母号空闲且 5H ≥ 设定阈值 → 主动抽下条健康 RT 推送上号
               </label>
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#93c5fd;cursor:pointer">
                 <input type="checkbox" id="bkAutoClaim" checked style="width:auto;margin:0"> 缺口不足时自动申领共享配额
@@ -509,8 +512,11 @@
                 <input id="famParentRT" class="mono" autocomplete="off" spellcheck="false" placeholder="1//0e...（留空也可建档）">
               </div>
               <div class="field" style="margin-bottom:0">
-                <label for="famPreMin">剩多少分钟刷新 5H 时自动上子号（-1=跟随全局，0=关闭）</label>
-                <input id="famPreMin" type="number" min="-1" max="290" value="-1">
+                <label for="famPreMin">提前上号(分) / 单母号 5H 阈值(%)（-1=跟随全局）</label>
+                <div class="actions">
+                  <input id="famPreMin" type="number" min="-1" max="290" value="-1" style="flex:1" title="距离 5H 刷新剩余多少分钟自动上子号（-1=跟随全局，0=关闭）">
+                  <input id="famMin5hPct" type="number" min="-1" max="100" value="-1" style="flex:1" title="单母号 5H 额度高于多少(%)自动抽健康 RT 推号（-1=跟随全局，0~100=自定义）">
+                </div>
               </div>
               <div class="field" style="margin-bottom:0">
                 <label for="famNote">备注（可选）</label>
@@ -727,7 +733,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.1.0 MIT Open Source</span>
+      <span class="sb-item mono">v1.1.1 MIT Open Source</span>
     </div>
   </footer>
 </div>

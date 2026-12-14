@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.0"
+const HelperVersion = "1.1.1"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -625,10 +625,14 @@ func main() {
 			}
 			var inputs []BykeyBatchItemInput
 			for _, it := range parsed {
+				px := strings.TrimSpace(it.ProxyURL)
+				if px == "" {
+					px = strings.TrimSpace(body.DefaultProxy)
+				}
 				inputs = append(inputs, BykeyBatchItemInput{
 					Email:        it.Email,
 					RefreshToken: it.RefreshToken,
-					ProxyURL:     strings.TrimSpace(body.DefaultProxy),
+					ProxyURL:     px,
 				})
 			}
 			if body.DryRun {
@@ -1034,7 +1038,7 @@ func main() {
 				return
 			}
 			st := strings.TrimSpace(body.State)
-			if st != "cooldown" && st != "exhausted" && st != "disabled" && st != "revoked" && st != "standby" {
+			if st != "cooldown" && st != "exhausted" && st != "disabled" && st != "kicked" && st != "revoked" && st != "standby" {
 				st = "standby"
 			}
 			reason := strings.TrimSpace(body.Reason)

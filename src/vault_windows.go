@@ -255,7 +255,9 @@ type FamilyParentAccount struct {
 	AutoVerifyOnReset      bool                 `json:"auto_verify_on_reset"`
 	AutoOnboardBykey       bool                 `json:"auto_onboard_bykey"`
 	PreRefreshLeadMinutes  int                  `json:"pre_refresh_lead_minutes"`
+	Min5hPctToAutoPush     *float64             `json:"min_5h_pct_to_auto_push,omitempty"`
 	LastPreRefreshCycleKey string               `json:"last_pre_refresh_cycle_key,omitempty"`
+	LastHigh5hPushCycleKey string               `json:"last_high_5h_push_cycle_key,omitempty"`
 	StandbyChildQueue      []FamilyStandbyChild `json:"standby_child_queue,omitempty"`
 	ParentQuota5hPct       *float64             `json:"parent_quota_5h_pct,omitempty"`
 	ParentQuotaWeeklyPct   *float64             `json:"parent_quota_weekly_pct,omitempty"`
@@ -1175,6 +1177,7 @@ func (v *LocalVault) GetBykeyConfigView() BykeyPlatformConfigView {
 		DefaultProxyURL:      c.DefaultProxyURL,
 		AutoClaimQuota:       c.AutoClaimQuota,
 		AutoReplaceOnAnomaly: c.AutoReplaceOnAnomaly,
+		AutoPushOnHigh5h:     c.AutoPushOnHigh5h,
 		DefaultPreRefreshMin: c.DefaultPreRefreshMin,
 		MinRemaining5hToSwap: c.MinRemaining5hToSwap,
 		UpdatedAt:            c.UpdatedAt,
@@ -1194,6 +1197,7 @@ type BykeyConfigPatch struct {
 	DefaultProxyURL      *string  `json:"default_proxy_url"`
 	AutoClaimQuota       *bool    `json:"auto_claim_quota"`
 	AutoReplaceOnAnomaly *bool    `json:"auto_replace_on_anomaly"`
+	AutoPushOnHigh5h     *bool    `json:"auto_push_on_high_5h"`
 	DefaultPreRefreshMin *int     `json:"default_pre_refresh_min"`
 	MinRemaining5hToSwap *float64 `json:"min_remaining_5h_to_swap"`
 }
@@ -1244,6 +1248,9 @@ func (v *LocalVault) SaveBykeyConfig(p BykeyConfigPatch) (BykeyPlatformConfigVie
 	if p.AutoReplaceOnAnomaly != nil {
 		c.AutoReplaceOnAnomaly = *p.AutoReplaceOnAnomaly
 	}
+	if p.AutoPushOnHigh5h != nil {
+		c.AutoPushOnHigh5h = *p.AutoPushOnHigh5h
+	}
 	if p.DefaultPreRefreshMin != nil {
 		c.DefaultPreRefreshMin = *p.DefaultPreRefreshMin
 	}
@@ -1269,6 +1276,7 @@ func (v *LocalVault) SaveBykeyConfig(p BykeyConfigPatch) (BykeyPlatformConfigVie
 		DefaultProxyURL:      c.DefaultProxyURL,
 		AutoClaimQuota:       c.AutoClaimQuota,
 		AutoReplaceOnAnomaly: c.AutoReplaceOnAnomaly,
+		AutoPushOnHigh5h:     c.AutoPushOnHigh5h,
 		DefaultPreRefreshMin: c.DefaultPreRefreshMin,
 		MinRemaining5hToSwap: c.MinRemaining5hToSwap,
 		UpdatedAt:            c.UpdatedAt,
@@ -1672,7 +1680,7 @@ func (v *LocalVault) PurgeDeadPlatformPool() (int, error) {
 	kept := make([]PlatformPoolAccount, 0, len(v.data.PlatformPool))
 	removed := 0
 	for _, a := range v.data.PlatformPool {
-		if a.State == "revoked" || a.State == "disabled" || a.State == "exhausted" {
+		if a.State == "revoked" || a.State == "disabled" || a.State == "exhausted" || a.State == "kicked" {
 			removed++
 			continue
 		}
@@ -1928,6 +1936,17 @@ func (v *LocalVault) UpsertFamilyParent(in FamilyParentAccount) (FamilyParentAcc
 			cur.AutoVerifyOnReset = in.AutoVerifyOnReset
 			cur.AutoOnboardBykey = in.AutoOnboardBykey
 			cur.PreRefreshLeadMinutes = in.PreRefreshLeadMinutes
+			if in.Min5hPctToAutoPush != nil {
+				if *in.Min5hPctToAutoPush < 0 {
+					cur.Min5hPctToAutoPush = nil
+				} else {
+					val := *in.Min5hPctToAutoPush
+					if val > 100 {
+						val = 100
+					}
+					cur.Min5hPctToAutoPush = &val
+				}
+			}
 			if in.Status == "active" || in.Status == "paused" || in.Status == "disabled" {
 				cur.Status = in.Status
 			}
@@ -1961,6 +1980,14 @@ func (v *LocalVault) UpsertFamilyParent(in FamilyParentAccount) (FamilyParentAcc
 	if vs == "" {
 		vs = "unverified"
 	}
+	var min5hPtr *float64
+	if in.Min5hPctToAutoPush != nil && *in.Min5hPctToAutoPush >= 0 {
+		val := *in.Min5hPctToAutoPush
+		if val > 100 {
+			val = 100
+		}
+		min5hPtr = &val
+	}
 	rec := FamilyParentAccount{
 		ID:                    randomHexID("fam_", 6),
 		Email:                 em,
@@ -1973,6 +2000,7 @@ func (v *LocalVault) UpsertFamilyParent(in FamilyParentAccount) (FamilyParentAcc
 		AutoVerifyOnReset:     in.AutoVerifyOnReset,
 		AutoOnboardBykey:      in.AutoOnboardBykey,
 		PreRefreshLeadMinutes: in.PreRefreshLeadMinutes,
+		Min5hPctToAutoPush:    min5hPtr,
 		Next5hResetAt:         in.Next5hResetAt,
 		NextWeeklyResetAt:     in.NextWeeklyResetAt,
 		VerifyStatus:          vs,
