@@ -51,6 +51,7 @@ type LocalOAuthAccount struct {
 	LastRefreshAt      string                   `json:"last_refresh_at,omitempty"`
 	LastError          string                   `json:"last_error,omitempty"`
 	CreatedAt          string                   `json:"created_at"`
+	LastHealth         *AccountHealthSnapshot   `json:"last_health,omitempty"`
 	ModelVerifications []LocalModelVerification `json:"model_verifications,omitempty"`
 }
 
@@ -73,6 +74,7 @@ type LocalAccountView struct {
 	LastRefreshAt     string                  `json:"last_refresh_at,omitempty"`
 	LastError         string                  `json:"last_error,omitempty"`
 	CreatedAt         string                  `json:"created_at"`
+	LastHealth        *AccountHealthSnapshot  `json:"last_health,omitempty"`
 	LastVerification  *LocalModelVerification `json:"last_verification,omitempty"`
 	VerificationCount int                     `json:"verification_count,omitempty"`
 }
@@ -153,12 +155,19 @@ type PlatformPoolAccount struct {
 	Tier             string   `json:"tier"`
 	Project          string   `json:"project"`
 	Note             string   `json:"note"`
-	State            string   `json:"state"` // active|standby|cooldown|exhausted|disabled|revoked
+	State            string   `json:"state"` // active|standby|cooldown|exhausted|disabled|revoked|kicked
+	LivenessStatus   string   `json:"liveness_status,omitempty"`
+	BykeyAccountID   string   `json:"bykey_account_id,omitempty"`
+	BykeyJobID       string   `json:"bykey_job_id,omitempty"`
+	BykeyStatus      string   `json:"bykey_status,omitempty"`
 	SlotIndex        int      `json:"slot_index"`
 	Quota5hPct       *float64 `json:"quota_5h_pct,omitempty"`
 	Quota5hReset     string   `json:"quota_5h_reset,omitempty"`
 	QuotaWeeklyPct   *float64 `json:"quota_weekly_pct,omitempty"`
 	QuotaWeeklyReset string   `json:"quota_weekly_reset,omitempty"`
+	ClaudePct        *float64 `json:"claude_pct,omitempty"`
+	GeminiProPct     *float64 `json:"gemini_pro_pct,omitempty"`
+	GeminiFlashPct   *float64 `json:"gemini_flash_pct,omitempty"`
 	CooldownUntil    string   `json:"cooldown_until,omitempty"`
 	FailCount        int      `json:"fail_count"`
 	TotalRequests    int64    `json:"total_requests"`
@@ -181,11 +190,19 @@ type PlatformPoolAccountView struct {
 	Project          string   `json:"project"`
 	Note             string   `json:"note"`
 	State            string   `json:"state"`
+	LivenessStatus   string   `json:"liveness_status,omitempty"`
+	BykeyAccountID   string   `json:"bykey_account_id,omitempty"`
+	BykeyJobID       string   `json:"bykey_job_id,omitempty"`
+	BykeyStatus      string   `json:"bykey_status,omitempty"`
 	SlotIndex        int      `json:"slot_index"`
 	Quota5hPct       *float64 `json:"quota_5h_pct,omitempty"`
 	Quota5hReset     string   `json:"quota_5h_reset,omitempty"`
+	Quota5hRemainMin *int     `json:"quota_5h_remain_min,omitempty"`
 	QuotaWeeklyPct   *float64 `json:"quota_weekly_pct,omitempty"`
 	QuotaWeeklyReset string   `json:"quota_weekly_reset,omitempty"`
+	ClaudePct        *float64 `json:"claude_pct,omitempty"`
+	GeminiProPct     *float64 `json:"gemini_pro_pct,omitempty"`
+	GeminiFlashPct   *float64 `json:"gemini_flash_pct,omitempty"`
 	CooldownUntil    string   `json:"cooldown_until,omitempty"`
 	FailCount        int      `json:"fail_count"`
 	TotalRequests    int64    `json:"total_requests"`
@@ -209,32 +226,53 @@ type PlatformSwapEvent struct {
 	DurationMs  int64  `json:"duration_ms,omitempty"`
 }
 
+type FamilyStandbyChild struct {
+	ID           string `json:"id"`
+	Email        string `json:"email,omitempty"`
+	RefreshToken string `json:"refresh_token"`
+	RTPreview    string `json:"rt_preview"`
+	Note         string `json:"note,omitempty"`
+	AddedAt      string `json:"added_at"`
+}
+
+type FamilyStandbyChildView struct {
+	ID        string `json:"id"`
+	Email     string `json:"email,omitempty"`
+	RTPreview string `json:"rt_preview"`
+	Note      string `json:"note,omitempty"`
+	AddedAt   string `json:"added_at"`
+}
+
 type FamilyParentAccount struct {
-	ID                     string   `json:"id"`
-	Email                  string   `json:"email"`
-	TierLabel              string   `json:"tier_label"` // e.g. ultra5x / ultra20x / pro
-	Note                   string   `json:"note"`
-	MaxChildren            int      `json:"max_children"`         // default 5 disposable child slots per parent
-	ParentRT               string   `json:"parent_rt,omitempty"`  // optional parent RT (DPAPI encrypted on disk) for reset/quota sensing & 29-model verification
-	ParentRTPreview        string   `json:"parent_rt_preview,omitempty"`
-	Status                 string   `json:"status"`               // active|paused|disabled
-	AutoVerifyOnReset      bool     `json:"auto_verify_on_reset"` // automatically verify all 29 models when 5h/weekly reset is detected
-	ParentQuota5hPct       *float64 `json:"parent_quota_5h_pct,omitempty"`
-	ParentQuotaWeeklyPct   *float64 `json:"parent_quota_weekly_pct,omitempty"`
-	Next5hResetAt          string   `json:"next_5h_reset_at,omitempty"`
-	NextWeeklyResetAt      string   `json:"next_weekly_reset_at,omitempty"`
-	LastResetKind          string   `json:"last_reset_kind,omitempty"` // 5h|weekly
-	LastResetAt            string   `json:"last_reset_at,omitempty"`
-	VerifyStatus           string   `json:"verify_status"` // unverified|pending_verify|all_ok|partial_fail
-	LastVerifyAt           string   `json:"last_verify_at,omitempty"`
-	LastVerifyTested       int      `json:"last_verify_tested,omitempty"`
-	LastVerifyUsable       int      `json:"last_verify_usable,omitempty"`
-	LastVerifyFailedModels []string `json:"last_verify_failed_models,omitempty"`
-	LastVerifyDetail       string   `json:"last_verify_detail,omitempty"`
-	CycleRetiredChildren   int      `json:"cycle_retired_children"` // disposable children exhausted in current weekly cycle
-	TotalRetiredChildren   int      `json:"total_retired_children"` // lifetime disposable children exhausted under this parent
-	LastCheckAt            string   `json:"last_check_at,omitempty"`
-	CreatedAt              string   `json:"created_at"`
+	ID                     string               `json:"id"`
+	Email                  string               `json:"email"`
+	TierLabel              string               `json:"tier_label"`
+	Note                   string               `json:"note"`
+	MaxChildren            int                  `json:"max_children"`
+	ParentRT               string               `json:"parent_rt,omitempty"`
+	ParentRTPreview        string               `json:"parent_rt_preview,omitempty"`
+	Status                 string               `json:"status"`
+	AutoVerifyOnReset      bool                 `json:"auto_verify_on_reset"`
+	AutoOnboardBykey       bool                 `json:"auto_onboard_bykey"`
+	PreRefreshLeadMinutes  int                  `json:"pre_refresh_lead_minutes"`
+	LastPreRefreshCycleKey string               `json:"last_pre_refresh_cycle_key,omitempty"`
+	StandbyChildQueue      []FamilyStandbyChild `json:"standby_child_queue,omitempty"`
+	ParentQuota5hPct       *float64             `json:"parent_quota_5h_pct,omitempty"`
+	ParentQuotaWeeklyPct   *float64             `json:"parent_quota_weekly_pct,omitempty"`
+	Next5hResetAt          string               `json:"next_5h_reset_at,omitempty"`
+	NextWeeklyResetAt      string               `json:"next_weekly_reset_at,omitempty"`
+	LastResetKind          string               `json:"last_reset_kind,omitempty"`
+	LastResetAt            string               `json:"last_reset_at,omitempty"`
+	VerifyStatus           string               `json:"verify_status"`
+	LastVerifyAt           string               `json:"last_verify_at,omitempty"`
+	LastVerifyTested       int                  `json:"last_verify_tested,omitempty"`
+	LastVerifyUsable       int                  `json:"last_verify_usable,omitempty"`
+	LastVerifyFailedModels []string             `json:"last_verify_failed_models,omitempty"`
+	LastVerifyDetail       string               `json:"last_verify_detail,omitempty"`
+	CycleRetiredChildren   int                  `json:"cycle_retired_children"`
+	TotalRetiredChildren   int                  `json:"total_retired_children"`
+	LastCheckAt            string               `json:"last_check_at,omitempty"`
+	CreatedAt              string               `json:"created_at"`
 }
 
 type FamilyAlert struct {
@@ -266,6 +304,7 @@ type localVaultPayload struct {
 	ProxyConfig       LocalProxyConfig      `json:"proxy_config"`
 	UsedProxyIPs      []UsedProxyIPRecord   `json:"used_proxy_ips"`
 	PlatformConfig    PlatformConfig        `json:"platform_config"`
+	BykeyConfig       BykeyPlatformConfig   `json:"bykey_config"`
 	PlatformPool      []PlatformPoolAccount `json:"platform_pool,omitempty"`
 	PlatformEvents    []PlatformSwapEvent   `json:"platform_events,omitempty"`
 	FamilyParents     []FamilyParentAccount `json:"family_parents,omitempty"`
@@ -391,6 +430,7 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 				NextSlot:    1,
 			},
 			PlatformConfig: defaultPlatformConfig(),
+			BykeyConfig:    defaultBykeyConfig(),
 		},
 	}
 	loadedOK := false
@@ -406,6 +446,11 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 				}
 				if loaded.ProxyConfig.NextSlot < 1 {
 					loaded.ProxyConfig.NextSlot = 1
+				}
+				if loaded.BykeyConfig.BaseURL == "" {
+					loaded.BykeyConfig = defaultBykeyConfig()
+				} else {
+					normalizeBykeyConfig(&loaded.BykeyConfig)
 				}
 				v.data = loaded
 				loadedOK = true
@@ -513,7 +558,14 @@ func toAccountView(a LocalOAuthAccount) LocalAccountView {
 		LastRefreshAt:     a.LastRefreshAt,
 		LastError:         a.LastError,
 		CreatedAt:         a.CreatedAt,
+		LastHealth:        a.LastHealth,
 		VerificationCount: len(a.ModelVerifications),
+	}
+	if out.LastHealth != nil && out.LastHealth.Quota5hResetAt != "" {
+		cp := *out.LastHealth
+		cp.Quota5hRemainMin = computeResetRemainingMinutes(cp.Quota5hResetAt, time.Now().UTC())
+		cp.QuotaWeeklyRemainMin = computeResetRemainingMinutes(cp.QuotaWeeklyResetAt, time.Now().UTC())
+		out.LastHealth = &cp
 	}
 	if n := len(a.ModelVerifications); n > 0 {
 		last := a.ModelVerifications[n-1]
@@ -1033,11 +1085,19 @@ func toPlatformPoolView(a PlatformPoolAccount, includeRT bool) PlatformPoolAccou
 		Project:          a.Project,
 		Note:             a.Note,
 		State:            a.State,
+		LivenessStatus:   a.LivenessStatus,
+		BykeyAccountID:   a.BykeyAccountID,
+		BykeyJobID:       a.BykeyJobID,
+		BykeyStatus:      a.BykeyStatus,
 		SlotIndex:        a.SlotIndex,
 		Quota5hPct:       a.Quota5hPct,
 		Quota5hReset:     a.Quota5hReset,
+		Quota5hRemainMin: computeResetRemainingMinutes(a.Quota5hReset, time.Now().UTC()),
 		QuotaWeeklyPct:   a.QuotaWeeklyPct,
 		QuotaWeeklyReset: a.QuotaWeeklyReset,
+		ClaudePct:        a.ClaudePct,
+		GeminiProPct:     a.GeminiProPct,
+		GeminiFlashPct:   a.GeminiFlashPct,
 		CooldownUntil:    a.CooldownUntil,
 		FailCount:        a.FailCount,
 		TotalRequests:    a.TotalRequests,
@@ -1052,6 +1112,167 @@ func toPlatformPoolView(a PlatformPoolAccount, includeRT bool) PlatformPoolAccou
 		out.RefreshToken = a.RefreshToken
 	}
 	return out
+}
+
+func (v *LocalVault) UpdateAccountHealth(id string, snap AccountHealthSnapshot) (*LocalAccountView, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	for i := range v.data.Accounts {
+		if v.data.Accounts[i].ID == id {
+			rec := &v.data.Accounts[i]
+			cp := snap
+			rec.LastHealth = &cp
+			rec.LastRefreshAt = nowStr
+			switch snap.LivenessStatus {
+			case "alive", "exhausted_5h", "exhausted_weekly":
+				rec.Status = "valid"
+				rec.LastError = snap.LivenessDetail
+			case "revoked":
+				rec.Status = "revoked"
+				rec.LastError = snap.LivenessDetail
+			case "banned", "kicked_from_family", "validation_required":
+				rec.Status = "error"
+				rec.LastError = snap.LivenessLabel + ": " + snap.LivenessDetail
+			}
+			if rec.TierTag == "" && snap.Tier != "" {
+				rec.TierTag = snap.Tier
+			}
+			if err := v.saveLocked(); err != nil {
+				return nil, err
+			}
+			view := toAccountView(*rec)
+			return &view, nil
+		}
+	}
+	return nil, fmt.Errorf("账号不存在")
+}
+
+func (v *LocalVault) GetBykeyConfigSecret() BykeyPlatformConfig {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c := v.data.BykeyConfig
+	normalizeBykeyConfig(&c)
+	return c
+}
+
+func (v *LocalVault) GetBykeyConfigView() BykeyPlatformConfigView {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c := v.data.BykeyConfig
+	normalizeBykeyConfig(&c)
+	return BykeyPlatformConfigView{
+		Enabled:              c.Enabled,
+		Configured:           c.Username != "" && c.Password != "",
+		BaseURL:              c.BaseURL,
+		Username:             c.Username,
+		PasswordPreview:      c.PasswordPreview,
+		Product:              c.Product,
+		TemplateKey:          c.TemplateKey,
+		TemplateRevision:     c.TemplateRevision,
+		BatchID:              c.BatchID,
+		BatchLabel:           c.BatchLabel,
+		DefaultProxyURL:      c.DefaultProxyURL,
+		AutoClaimQuota:       c.AutoClaimQuota,
+		AutoReplaceOnAnomaly: c.AutoReplaceOnAnomaly,
+		DefaultPreRefreshMin: c.DefaultPreRefreshMin,
+		MinRemaining5hToSwap: c.MinRemaining5hToSwap,
+		UpdatedAt:            c.UpdatedAt,
+	}
+}
+
+type BykeyConfigPatch struct {
+	Enabled              *bool    `json:"enabled"`
+	BaseURL              *string  `json:"base_url"`
+	Username             *string  `json:"username"`
+	Password             *string  `json:"password"`
+	Product              *string  `json:"product"`
+	TemplateKey          *string  `json:"template_key"`
+	TemplateRevision     *int     `json:"template_revision"`
+	BatchID              *string  `json:"batch_id"`
+	BatchLabel           *string  `json:"batch_label"`
+	DefaultProxyURL      *string  `json:"default_proxy_url"`
+	AutoClaimQuota       *bool    `json:"auto_claim_quota"`
+	AutoReplaceOnAnomaly *bool    `json:"auto_replace_on_anomaly"`
+	DefaultPreRefreshMin *int     `json:"default_pre_refresh_min"`
+	MinRemaining5hToSwap *float64 `json:"min_remaining_5h_to_swap"`
+}
+
+func (v *LocalVault) SaveBykeyConfig(p BykeyConfigPatch) (BykeyPlatformConfigView, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c := &v.data.BykeyConfig
+	normalizeBykeyConfig(c)
+	if p.BaseURL != nil {
+		u, err := validateBykeyBaseURL(*p.BaseURL)
+		if err != nil {
+			return BykeyPlatformConfigView{}, err
+		}
+		c.BaseURL = u
+	}
+	if p.Username != nil {
+		c.Username = strings.TrimSpace(*p.Username)
+	}
+	if p.Password != nil && strings.TrimSpace(*p.Password) != "" {
+		c.Password = strings.TrimSpace(*p.Password)
+		c.PasswordPreview = maskSecretStr(c.Password, 2, 2)
+	}
+	if p.Product != nil {
+		c.Product = strings.TrimSpace(*p.Product)
+	}
+	if p.TemplateKey != nil {
+		c.TemplateKey = strings.TrimSpace(*p.TemplateKey)
+	}
+	if p.TemplateRevision != nil {
+		c.TemplateRevision = *p.TemplateRevision
+	}
+	if p.BatchID != nil {
+		c.BatchID = strings.TrimSpace(*p.BatchID)
+	}
+	if p.BatchLabel != nil {
+		c.BatchLabel = strings.TrimSpace(*p.BatchLabel)
+	}
+	if p.DefaultProxyURL != nil {
+		c.DefaultProxyURL = strings.TrimSpace(*p.DefaultProxyURL)
+	}
+	if p.Enabled != nil {
+		c.Enabled = *p.Enabled
+	}
+	if p.AutoClaimQuota != nil {
+		c.AutoClaimQuota = *p.AutoClaimQuota
+	}
+	if p.AutoReplaceOnAnomaly != nil {
+		c.AutoReplaceOnAnomaly = *p.AutoReplaceOnAnomaly
+	}
+	if p.DefaultPreRefreshMin != nil {
+		c.DefaultPreRefreshMin = *p.DefaultPreRefreshMin
+	}
+	if p.MinRemaining5hToSwap != nil {
+		c.MinRemaining5hToSwap = *p.MinRemaining5hToSwap
+	}
+	normalizeBykeyConfig(c)
+	c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := v.saveLocked(); err != nil {
+		return BykeyPlatformConfigView{}, err
+	}
+	return BykeyPlatformConfigView{
+		Enabled:              c.Enabled,
+		Configured:           c.Username != "" && c.Password != "",
+		BaseURL:              c.BaseURL,
+		Username:             c.Username,
+		PasswordPreview:      c.PasswordPreview,
+		Product:              c.Product,
+		TemplateKey:          c.TemplateKey,
+		TemplateRevision:     c.TemplateRevision,
+		BatchID:              c.BatchID,
+		BatchLabel:           c.BatchLabel,
+		DefaultProxyURL:      c.DefaultProxyURL,
+		AutoClaimQuota:       c.AutoClaimQuota,
+		AutoReplaceOnAnomaly: c.AutoReplaceOnAnomaly,
+		DefaultPreRefreshMin: c.DefaultPreRefreshMin,
+		MinRemaining5hToSwap: c.MinRemaining5hToSwap,
+		UpdatedAt:            c.UpdatedAt,
+	}, nil
 }
 
 func (v *LocalVault) GetPlatformConfig() PlatformConfig {
@@ -1322,6 +1543,27 @@ func (v *LocalVault) UpsertPlatformPoolAccount(in PlatformPoolAccount) (Platform
 			if in.CooldownUntil != "" {
 				cur.CooldownUntil = in.CooldownUntil
 			}
+			if in.LivenessStatus != "" {
+				cur.LivenessStatus = in.LivenessStatus
+			}
+			if in.BykeyAccountID != "" {
+				cur.BykeyAccountID = in.BykeyAccountID
+			}
+			if in.BykeyJobID != "" {
+				cur.BykeyJobID = in.BykeyJobID
+			}
+			if in.BykeyStatus != "" {
+				cur.BykeyStatus = in.BykeyStatus
+			}
+			if in.ClaudePct != nil {
+				cur.ClaudePct = in.ClaudePct
+			}
+			if in.GeminiProPct != nil {
+				cur.GeminiProPct = in.GeminiProPct
+			}
+			if in.GeminiFlashPct != nil {
+				cur.GeminiFlashPct = in.GeminiFlashPct
+			}
 			cur.LastCheckAt = now
 			cur.LastError = in.LastError
 			// If re-importing a healthy RT for a previously dead entry, restore it to standby!
@@ -1356,11 +1598,18 @@ func (v *LocalVault) UpsertPlatformPoolAccount(in PlatformPoolAccount) (Platform
 		Project:          in.Project,
 		Note:             in.Note,
 		State:            st,
+		LivenessStatus:   in.LivenessStatus,
+		BykeyAccountID:   in.BykeyAccountID,
+		BykeyJobID:       in.BykeyJobID,
+		BykeyStatus:      in.BykeyStatus,
 		SlotIndex:        0,
 		Quota5hPct:       in.Quota5hPct,
 		Quota5hReset:     in.Quota5hReset,
 		QuotaWeeklyPct:   in.QuotaWeeklyPct,
 		QuotaWeeklyReset: in.QuotaWeeklyReset,
+		ClaudePct:        in.ClaudePct,
+		GeminiProPct:     in.GeminiProPct,
+		GeminiFlashPct:   in.GeminiFlashPct,
 		CooldownUntil:    in.CooldownUntil,
 		LastError:        in.LastError,
 		LastCheckAt:      now,
@@ -1677,6 +1926,8 @@ func (v *LocalVault) UpsertFamilyParent(in FamilyParentAccount) (FamilyParentAcc
 			cur.Note = strings.TrimSpace(in.Note)
 			cur.MaxChildren = maxC
 			cur.AutoVerifyOnReset = in.AutoVerifyOnReset
+			cur.AutoOnboardBykey = in.AutoOnboardBykey
+			cur.PreRefreshLeadMinutes = in.PreRefreshLeadMinutes
 			if in.Status == "active" || in.Status == "paused" || in.Status == "disabled" {
 				cur.Status = in.Status
 			}
@@ -1711,19 +1962,21 @@ func (v *LocalVault) UpsertFamilyParent(in FamilyParentAccount) (FamilyParentAcc
 		vs = "unverified"
 	}
 	rec := FamilyParentAccount{
-		ID:                randomHexID("fam_", 6),
-		Email:             em,
-		TierLabel:         strings.TrimSpace(in.TierLabel),
-		Note:              strings.TrimSpace(in.Note),
-		MaxChildren:       maxC,
-		ParentRT:          rt,
-		ParentRTPreview:   rtPrev,
-		Status:            st,
-		AutoVerifyOnReset: in.AutoVerifyOnReset,
-		Next5hResetAt:     in.Next5hResetAt,
-		NextWeeklyResetAt: in.NextWeeklyResetAt,
-		VerifyStatus:      vs,
-		CreatedAt:         now,
+		ID:                    randomHexID("fam_", 6),
+		Email:                 em,
+		TierLabel:             strings.TrimSpace(in.TierLabel),
+		Note:                  strings.TrimSpace(in.Note),
+		MaxChildren:           maxC,
+		ParentRT:              rt,
+		ParentRTPreview:       rtPrev,
+		Status:                st,
+		AutoVerifyOnReset:     in.AutoVerifyOnReset,
+		AutoOnboardBykey:      in.AutoOnboardBykey,
+		PreRefreshLeadMinutes: in.PreRefreshLeadMinutes,
+		Next5hResetAt:         in.Next5hResetAt,
+		NextWeeklyResetAt:     in.NextWeeklyResetAt,
+		VerifyStatus:          vs,
+		CreatedAt:             now,
 	}
 	v.data.FamilyParents = append(v.data.FamilyParents, rec)
 	if err := v.saveLocked(); err != nil {
@@ -1832,4 +2085,85 @@ func (v *LocalVault) AckFamilyAlert(id string) (bool, error) {
 		return true, v.saveLocked()
 	}
 	return false, nil
+}
+
+func (v *LocalVault) EnqueueFamilyStandbyChildren(parentID string, items []FamilyStandbyChild) (int, int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.FamilyParents {
+		p := &v.data.FamilyParents[i]
+		if p.ID != parentID {
+			continue
+		}
+		seenRT := map[string]bool{}
+		for _, ex := range p.StandbyChildQueue {
+			seenRT[ex.RefreshToken] = true
+		}
+		added := 0
+		now := time.Now().UTC().Format(time.RFC3339)
+		for _, it := range items {
+			rt := strings.TrimSpace(it.RefreshToken)
+			if !strings.HasPrefix(rt, "1//") || seenRT[rt] {
+				continue
+			}
+			seenRT[rt] = true
+			p.StandbyChildQueue = append(p.StandbyChildQueue, FamilyStandbyChild{
+				ID:           randomHexID("fsc_", 5),
+				Email:        strings.ToLower(strings.TrimSpace(it.Email)),
+				RefreshToken: rt,
+				RTPreview:    maskSecretStr(rt, 6, 4),
+				Note:         strings.TrimSpace(it.Note),
+				AddedAt:      now,
+			})
+			added++
+		}
+		if added > 0 {
+			if err := v.saveLocked(); err != nil {
+				return 0, len(p.StandbyChildQueue), err
+			}
+		}
+		return added, len(p.StandbyChildQueue), nil
+	}
+	return 0, 0, fmt.Errorf("母账号不存在")
+}
+
+func (v *LocalVault) PopNextFamilyStandbyChild(parentID string) (*FamilyStandbyChild, int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.FamilyParents {
+		p := &v.data.FamilyParents[i]
+		if p.ID != parentID {
+			continue
+		}
+		if len(p.StandbyChildQueue) == 0 {
+			return nil, 0, nil
+		}
+		head := p.StandbyChildQueue[0]
+		p.StandbyChildQueue = p.StandbyChildQueue[1:]
+		if err := v.saveLocked(); err != nil {
+			return nil, len(p.StandbyChildQueue), err
+		}
+		return &head, len(p.StandbyChildQueue), nil
+	}
+	return nil, 0, fmt.Errorf("母账号不存在")
+}
+
+func (v *LocalVault) ClearFamilyStandbyQueue(parentID string) (int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.FamilyParents {
+		p := &v.data.FamilyParents[i]
+		if p.ID != parentID {
+			continue
+		}
+		removed := len(p.StandbyChildQueue)
+		p.StandbyChildQueue = nil
+		if removed > 0 {
+			if err := v.saveLocked(); err != nil {
+				return 0, err
+			}
+		}
+		return removed, nil
+	}
+	return 0, fmt.Errorf("母账号不存在")
 }

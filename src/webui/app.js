@@ -49,6 +49,13 @@ function fmtCountdown(sec){
   const s=Math.max(0,Math.floor(Number(sec||0)));
   return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
 }
+function fmtRemainMin(mins){
+  if(mins==null||isNaN(Number(mins)))return '';
+  const m=Math.max(0,Math.round(Number(mins)));
+  if(m<60)return m+' 分钟';
+  const h=Math.floor(m/60), r=m%60;
+  return h+'h '+(r?r+'m':'0m')+' ('+m+'m)';
+}
 function escHtml(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function copyText(txt,msg){
   if(navigator.clipboard){navigator.clipboard.writeText(txt).then(()=>toast(msg||'已复制','ok')).catch(()=>toast('复制失败','err'));}
@@ -686,24 +693,61 @@ function renderAccounts(){
   }else{
     const wrap=el('div','tbl-wrap');
     const tbl=el('table');
-    tbl.innerHTML='<thead><tr><th>邮箱</th><th>美国出口 IP</th><th>会员</th><th>入库时间</th><th>备注</th><th>RT 预览</th><th>状态</th><th>模型</th><th style="text-align:right">操作</th></tr></thead>';
+    tbl.innerHTML='<thead><tr><th>邮箱 / 档位</th><th>四维存活</th><th>5H 额度 & 刷新倒计时</th><th>Claude / Gemini</th><th>出口 IP</th><th>RT 预览</th><th>模型</th><th style="text-align:right">操作</th></tr></thead>';
     const tb=el('tbody');
     const stMap={valid:'RT 有效',revoked:'已失效',error:'异常',disabled:'已停用'};
+    const liveCls={alive:'valid',banned:'revoked',kicked_from_family:'revoked',revoked:'revoked',validation_required:'cooldown',exhausted_5h:'cooldown',exhausted_weekly:'revoked',network_error:''};
     for(const a of list){
       const tr=el('tr');
-      tr.appendChild(el('td',null,a.email));
+      const tdEm=el('td');
+      tdEm.innerHTML='<div>'+escHtml(a.email)+'</div><div class="actions" style="margin-top:3px">'+
+        '<span class="b '+(a.tier_tag?'valid':'')+'" style="cursor:pointer" data-edit-tier="1">'+escHtml(a.tier_tag||'未标档位')+'</span>'+
+        (a.note?'<span class="hint">'+escHtml(a.note)+'</span>':'')+'</div>';
+      const tierEl=tdEm.querySelector('[data-edit-tier]');
+      if(tierEl)tierEl.onclick=()=>editAccountField(a,'tier_tag','会员标签（pro / ultra5x / ultra20x）');
+      tr.appendChild(tdEm);
+
+      const h=a.last_health;
+      const tdLive=el('td');
+      if(h&&h.liveness_status){
+        const lb=el('span','b '+(liveCls[h.liveness_status]||''),h.liveness_label||h.liveness_status);
+        if(h.liveness_detail)lb.title=h.liveness_detail;
+        tdLive.appendChild(lb);
+        if(h.validation_url&&/^https:\/\//i.test(h.validation_url)){
+          const lk=el('a','hint',' 去验证↗');lk.href=h.validation_url;lk.target='_blank';lk.rel='noopener noreferrer';lk.style.color='#7dd3fc';
+          tdLive.appendChild(lk);
+        }
+      }else{
+        tdLive.appendChild(el('span','b '+a.status,stMap[a.status]||a.status));
+      }
+      tr.appendChild(tdLive);
+
+      const td5h=el('td','mono');
+      if(h&&(h.quota_5h_pct!=null||h.quota_5h_remain_min!=null)){
+        const pct=h.quota_5h_pct!=null?Number(h.quota_5h_pct).toFixed(0)+'%':'-';
+        const cd=h.quota_5h_remain_min!=null?('⏱ 剩 '+fmtRemainMin(h.quota_5h_remain_min)):'';
+        td5h.innerHTML='<div><b>'+escHtml(pct)+'</b> '+(h.quota_weekly_pct!=null?('<span class="hint">周 '+Number(h.quota_weekly_pct).toFixed(0)+'%</span>'):'')+'</div>'+
+          (cd?'<div class="hint" style="color:'+(h.quota_5h_remain_min<=15?'#fbbf24':'#7dd3fc')+'">'+escHtml(cd)+'</div>':'');
+      }else td5h.textContent='-';
+      tr.appendChild(td5h);
+
+      const tdGrp=el('td','mono');
+      if(h&&(h.claude_pct!=null||h.gemini_pro_pct!=null||h.gemini_flash_pct!=null)){
+        const bits=[];
+        if(h.claude_pct!=null)bits.push('C:'+Math.round(h.claude_pct)+'%');
+        if(h.gemini_pro_pct!=null)bits.push('G:'+Math.round(h.gemini_pro_pct)+'%');
+        if(h.gemini_flash_pct!=null)bits.push('F:'+Math.round(h.gemini_flash_pct)+'%');
+        tdGrp.textContent=bits.join(' · ');
+      }else tdGrp.textContent='-';
+      tr.appendChild(tdGrp);
+
       const tdIp=el('td','mono');
-      if(a.proxy_ip){const b=el('span','ip-badge','🇺🇸 '+a.proxy_ip);if(a.proxy_region)b.title=a.proxy_region;tdIp.appendChild(b);}
+      if(a.proxy_ip){const b=el('span','ip-badge','🌐 '+a.proxy_ip);if(a.proxy_region)b.title=a.proxy_region;tdIp.appendChild(b);}
       else tdIp.textContent='-';
       tr.appendChild(tdIp);
-      const tdTier=el('td');
-      const tag=el('span','b '+(a.tier_tag?'valid':''),a.tier_tag||'未标');
-      tag.style.cursor='pointer';tag.onclick=()=>editAccountField(a,'tier_tag','会员标签（pro / ultra5x / ultra20x）');
-      tdTier.appendChild(tag);tr.appendChild(tdTier);
-      tr.appendChild(el('td','mono',fmtTime(a.created_at)));
-      const tdNote=el('td',null,a.note||'-');tdNote.style.cursor='pointer';tdNote.onclick=()=>editAccountField(a,'note','账号备注');tr.appendChild(tdNote);
+
       tr.appendChild(el('td','mono',a.rt_preview));
-      const tdSt=el('td');tdSt.appendChild(el('span','b '+a.status,stMap[a.status]||a.status));tr.appendChild(tdSt);
+
       const tdMv=el('td','mono');
       if(a.last_verification){
         const mv=a.last_verification;
@@ -712,10 +756,11 @@ function renderAccounts(){
         tdMv.appendChild(mBtn);
       }else tdMv.textContent='-';
       tr.appendChild(tdMv);
+
       const tdOp=el('td');tdOp.style.textAlign='right';
       const ops=el('div','actions');ops.style.justifyContent='flex-end';
       const mk=(l,fn,cls)=>{const b=el('button','sm'+(cls?' '+cls:''),l);b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){toast(e.message,'err');}b.disabled=false;};return b;};
-      ops.appendChild(mk('验活',()=>refreshOne(a),'soft'));
+      ops.appendChild(mk('体检',()=>healthCheckOne(a),'primary'));
       ops.appendChild(mk('RT/AT',()=>revealToken(a),'gold'));
       ops.appendChild(mk('验29模型',()=>verifyModels(a),'soft'));
       ops.appendChild(mk('移除',()=>deleteAccount(a),'danger'));
@@ -802,6 +847,40 @@ async function cleanupRevoked(){
   const d=await jpost('/api/local/accounts/cleanup-revoked',{});
   toast('已清理 '+(d.removed||0)+' 个失效账号','ok');
   await loadLocalDashboard();
+}
+async function healthCheckOne(a){
+  const d=await jpost('/api/local/accounts/'+a.id+'/health',{});
+  const cd=d.quota_5h_remain_min!=null?(' · 5H刷新剩 '+fmtRemainMin(d.quota_5h_remain_min)):'';
+  const q5=d.quota_5h_pct!=null?(' · 5H '+Math.round(d.quota_5h_pct)+'%'):'';
+  toast(a.email+'：'+(d.liveness_label||d.liveness_status)+q5+cd,d.liveness_status==='alive'?'ok':'err');
+  await loadLocalDashboard();
+}
+async function healthCheckAllAccounts(){
+  const b=$('#bHealthAll');b.disabled=true;b.textContent='全库深度体检中…';
+  try{
+    const d=await jpost('/api/local/accounts/health-all',{});
+    toast('体检完成 '+d.total+' 个：真存活 '+d.alive+' · 封禁 '+d.banned+' · 踢出家庭组 '+d.kicked_from_family+' · 需验证 '+d.validation_required+' · 吊销 '+d.revoked,'ok');
+    await loadLocalDashboard();
+  }catch(e){toast(e.message,'err');}
+  b.disabled=false;b.textContent='🩺 批量检测存活/5H额度/倒计时';
+}
+async function exportLocalAsBykeyJSON(){
+  const valid=STATE.accounts.filter(a=>a.status==='valid'&&!a.deleted);
+  if(!valid.length){toast('本地账号库暂无有效账号','err');return;}
+  const out=[];
+  for(const a of valid){
+    try{
+      const tok=await jpost('/api/local/accounts/'+a.id+'/token',{});
+      if(tok&&tok.refresh_token){out.push({email:a.email,refresh_token:tok.refresh_token});}
+    }catch(e){}
+  }
+  if(!out.length){toast('未能提取到有效 RT','err');return;}
+  const txt=JSON.stringify(out,null,2);
+  showResultModal('agy.bykey.ai 标准批量账号 JSON（共 '+out.length+' 个 · 无需密码与 2FA）',
+    '<div class="hint" style="margin-bottom:8px">直接复制贴入 agy.bykey.ai 的「批量账号 JSON」输入框即可提交：</div>'+
+    '<div class="code-box mono" style="max-height:320px;overflow:auto">'+escHtml(txt)+'</div>'+
+    '<div class="actions" style="margin-top:8px"><button class="gold sm" id="btnCpBkExport">一键复制批量 JSON</button></div>');
+  $('#btnCpBkExport').onclick=()=>copyText(txt,'已复制 '+out.length+' 条 agy.bykey.ai 批量 JSON');
 }
 function exportCsv(){
   const rows=[['email','proxy_ip','proxy_region','tier_tag','note','status','rt_preview','created_at']];
@@ -1390,8 +1469,160 @@ async function loadFamilyOverview(){
     $('#kFamPendingVerify').textContent=String(d.pending_verify_parents||0);
     $('#kFamPendingVerify').style.color=(d.pending_verify_parents||0)>0?'#fbbf24':'#34d399';
   }
+  if(d.bykey)renderBykeyConfig(d.bykey);
   renderFamilyAlerts(d.alerts||[]);
   renderFamilyParents(d.parents||[]);
+}
+
+let BYKEY_BATCH_OPTS=[];
+function renderBykeyConfig(c){
+  if(!c)return;
+  if($('#bkBaseUrl'))$('#bkBaseUrl').value=c.base_url||'https://agy.bykey.ai';
+  if($('#bkUser'))$('#bkUser').value=c.username||'';
+  if($('#bkPreMin'))$('#bkPreMin').value=String(c.default_pre_refresh_min!=null?c.default_pre_refresh_min:10);
+  if($('#bkMin5h'))$('#bkMin5h').value=String(c.min_remaining_5h_to_swap!=null?c.min_remaining_5h_to_swap:5);
+  if($('#bkProxy'))$('#bkProxy').value=c.default_proxy_url||'';
+  if($('#bkEnabled'))$('#bkEnabled').checked=Boolean(c.enabled);
+  if($('#bkAutoReplace'))$('#bkAutoReplace').checked=Boolean(c.auto_replace_on_anomaly);
+  if($('#bkAutoClaim'))$('#bkAutoClaim').checked=Boolean(c.auto_claim_quota);
+  const sel=$('#bkBatchSelect');
+  if(sel&&c.batch_id&&![...sel.options].some(o=>o.value===c.batch_id)){
+    const o=el('option',null,c.batch_label||c.batch_id);o.value=c.batch_id;sel.appendChild(o);
+  }
+  if(sel&&c.batch_id)sel.value=c.batch_id;
+  if($('#bkStatusHint')){
+    $('#bkStatusHint').textContent=c.configured
+      ?((c.enabled?'✓ 已启用 · ':'已配置(未启用) · ')+c.username+' · 提前 '+c.default_pre_refresh_min+' 分钟上子号'+(c.batch_label?(' · '+c.batch_label):''))
+      :'尚未配置 agy.bykey.ai 账号（可仅用「批量 JSON 导出」）';
+  }
+}
+
+async function saveBykeyConfig(){
+  const b=$('#btnBkSave');b.disabled=true;b.textContent='保存中…';
+  try{
+    const selVal=$('#bkBatchSelect')?.value||'';
+    const picked=BYKEY_BATCH_OPTS.find(x=>x.batch_id===selVal);
+    const patch={
+      enabled:Boolean($('#bkEnabled')?.checked),
+      base_url:($('#bkBaseUrl')?.value||'').trim(),
+      username:($('#bkUser')?.value||'').trim(),
+      password:($('#bkPass')?.value||'').trim(),
+      default_proxy_url:($('#bkProxy')?.value||'').trim(),
+      auto_claim_quota:Boolean($('#bkAutoClaim')?.checked),
+      auto_replace_on_anomaly:Boolean($('#bkAutoReplace')?.checked),
+      default_pre_refresh_min:Number($('#bkPreMin')?.value||10),
+      min_remaining_5h_to_swap:Number($('#bkMin5h')?.value||5),
+    };
+    if(picked){
+      patch.template_key=picked.template_key;
+      patch.template_revision=picked.template_revision;
+      patch.batch_id=picked.batch_id;
+      patch.batch_label=picked.label;
+    }
+    const d=await jpost('/api/local/bykey/config',patch);
+    if(!d.ok)throw new Error(d.error||'保存失败');
+    if($('#bkPass'))$('#bkPass').value='';
+    renderBykeyConfig(d.config);
+    toast('agy.bykey.ai 台子配置已 DPAPI 加密保存','ok');
+  }catch(e){toast(e.message,'err');}
+  b.disabled=false;b.textContent='💾 保存台子配置';
+}
+
+async function fetchBykeyOptions(){
+  const b=$('#btnBkFetchOpts');b.disabled=true;b.textContent='连接拉取中…';
+  try{
+    const d=await jpost('/api/local/bykey/options',{});
+    if(!d.ok)throw new Error(d.error||'连接失败');
+    BYKEY_BATCH_OPTS=d.batches||[];
+    const sel=$('#bkBatchSelect');
+    if(sel){
+      sel.innerHTML='<option value="">自动选择首个可用批次</option>';
+      for(const bt of BYKEY_BATCH_OPTS){
+        const o=el('option',null,bt.label);o.value=bt.batch_id;sel.appendChild(o);
+      }
+      if(BYKEY_BATCH_OPTS.length)sel.value=BYKEY_BATCH_OPTS[0].batch_id;
+    }
+    const q=d.quota||{};
+    toast('连接成功！拉取到 '+BYKEY_BATCH_OPTS.length+' 个投递批次 · 可建单='+(q.can_create?'是':'否')+' · 共享缺口='+(q.shared_available||0),'ok');
+  }catch(e){toast(e.message,'err');}
+  b.disabled=false;b.textContent='🔄 连接 & 拉取投递批次';
+}
+
+function openBykeyBatchModal(){
+  $('#bkBatchOut').innerHTML='';
+  openModal('#bykeyBatchModal');
+}
+
+async function runBykeyBatch(dryRun){
+  const text=($('#bkBatchInput')?.value||'').trim();
+  if(!text){toast('请粘贴至少一条 1// refresh_token','err');return;}
+  const defaultProxy=($('#bkBatchProxy')?.value||'').trim();
+  const out=$('#bkBatchOut');
+  const b=$(dryRun?'#btnBkGenJson':'#btnBkSubmitBatch');
+  b.disabled=true;
+  out.innerHTML='<div class="hint">'+(dryRun?'正在用 RT 自动反查邮箱并生成标准批量 JSON…':'正在反查邮箱并调用 Open API 批量提交上号…')+'</div>';
+  try{
+    const d=await jpost('/api/local/bykey/submit-batch',{text,default_proxy:defaultProxy,dry_run:dryRun});
+    if(dryRun){
+      const jsonStr=d.export_json||'[]';
+      out.innerHTML='<div class="b valid" style="display:block;padding:8px;margin-bottom:6px">✓ 已生成 '+d.count+' 条标准批量账号 JSON（无需密码与 2FA）</div>'+
+        '<div class="code-box mono" style="max-height:200px;overflow:auto">'+escHtml(jsonStr)+'</div>';
+      copyText(jsonStr,'已复制 '+d.count+' 条 agy.bykey.ai 标准批量 JSON');
+    }else{
+      out.innerHTML='<div class="b valid" style="display:block;padding:8px">✓ 批量提交成功！批次任务 ID：'+escHtml(d.batch_job_id||'-')+' · 成功 '+d.submitted+' 条 · 失败 '+(d.failed||0)+' 条</div>';
+      toast('批量提交成功：'+d.submitted+' 条','ok');
+    }
+  }catch(e){
+    out.innerHTML='<div class="b revoked" style="display:block;padding:8px">✗ '+escHtml(e.message)+'</div>';
+    toast(e.message,'err');
+  }
+  b.disabled=false;
+}
+
+function openFamilyStandbyModal(p){
+  $('#famStandbyParentId').value=p.id;
+  $('#famStandbyTitle').textContent='母号 '+p.email+' 备用子号 RT 队列（'+p.standby_queue_count+' 条待命）';
+  $('#famStandbyHint').textContent='触发「子号禁用/被踢且未吃满 5H」或「剩余 '+p.effective_pre_refresh_min+' 分钟刷新 5H」时，将自动按序抽取下方健康 RT 上号。';
+  const pv=$('#famStandbyPreview');
+  const items=p.standby_queue_preview||[];
+  pv.innerHTML=items.length
+    ?('<div class="hint" style="margin-bottom:4px">当前排队中（前 '+items.length+' 条）：</div><div class="actions">'+items.map((x,i)=>'<span class="ip-badge mono">#'+(i+1)+' '+escHtml(x.email||x.rt_preview)+'</span>').join('')+'</div>')
+    :'<div class="hint">当前备用队列为空，请在下方粘贴纯 1//... RT 加入待命。</div>';
+  $('#famStandbyInput').value='';
+  openModal('#famStandbyModal');
+}
+
+async function enqueueParentStandby(){
+  const pid=$('#famStandbyParentId').value;
+  const text=($('#famStandbyInput')?.value||'').trim();
+  if(!text){toast('请粘贴至少一条 1// RT','err');return;}
+  const b=$('#btnFamStandbyAdd');b.disabled=true;
+  try{
+    const d=await jpost('/api/local/family/standby/enqueue',{parent_id:pid,text});
+    if(!d.ok)throw new Error(d.error||'追加失败');
+    closeModal('#famStandbyModal');
+    toast('已加密追加 '+d.added+' 条备用子号 RT（队列共 '+d.queue_count+' 条）','ok');
+    await loadFamilyOverview();
+  }catch(e){toast(e.message,'err');}
+  b.disabled=false;
+}
+
+async function clearParentStandbyQueue(){
+  const pid=$('#famStandbyParentId').value;
+  if(!confirm('清空该母账号的全部待命子号 RT 队列？'))return;
+  const d=await jpost('/api/local/family/standby/clear',{parent_id:pid});
+  closeModal('#famStandbyModal');
+  toast('已清空 '+(d.removed||0)+' 条待命 RT','info');
+  await loadFamilyOverview();
+}
+
+async function pushStandbyChildNow(p){
+  try{
+    const d=await jpost('/api/local/family/standby/push-now',{parent_id:p.id});
+    if(!d.ok)throw new Error(d.error||'推号失败');
+    toast(d.message||('已推子号 '+d.email+' 上线'),'ok');
+    await Promise.all([loadFamilyOverview(),loadPlatformState()]);
+  }catch(e){toast(e.message,'err');}
 }
 
 function renderFamilyAlerts(alerts){
@@ -1465,15 +1696,22 @@ function renderFamilyParents(parents){
     statsRow.appendChild(el('span','hint mono','已消耗一次性子号：本周期 '+p.cycle_retired_children+' / 累计 '+p.total_retired_children));
     card.appendChild(statsRow);
 
-    // Parent Self Reset Times (if tracked)
+    // Parent Self Reset Times + Live 5H Countdown + Auto-Onboard Rules
     const metaBits=[];
     if(p.parent_quota_5h_pct!=null)metaBits.push('母号 5h 剩 '+Number(p.parent_quota_5h_pct).toFixed(1)+'%');
     if(p.parent_quota_weekly_pct!=null)metaBits.push('母号周剩 '+Number(p.parent_quota_weekly_pct).toFixed(1)+'%');
-    if(p.next_5h_reset_at)metaBits.push('5h重置 '+fmtTime(p.next_5h_reset_at));
+    if(p.next_5h_remain_min!=null)metaBits.push('⏱ 5H刷新倒计时: 剩 '+fmtRemainMin(p.next_5h_remain_min));
+    else if(p.next_5h_reset_at)metaBits.push('5h重置 '+fmtTime(p.next_5h_reset_at));
     if(p.next_weekly_reset_at)metaBits.push('周刷新 '+fmtTime(p.next_weekly_reset_at));
+    if(p.effective_pre_refresh_min>0)metaBits.push('提前 '+p.effective_pre_refresh_min+' 分钟自动上子号');
+    if(p.auto_onboard_bykey)metaBits.push('自动推 agy.bykey.ai');
     if(p.note)metaBits.push('备注：'+p.note);
     if(metaBits.length){
-      card.appendChild(el('div','hint mono',metaBits.join(' · ')));
+      const mb=el('div','hint mono',metaBits.join(' · '));
+      if(p.next_5h_remain_min!=null&&p.effective_pre_refresh_min>0&&p.next_5h_remain_min<=p.effective_pre_refresh_min){
+        mb.style.color='#fbbf24';
+      }
+      card.appendChild(mb);
     }
 
     // 5 Disposable Child Slots Visual Grid (Spent | Active | Free)
@@ -1515,6 +1753,17 @@ function renderFamilyParents(parents){
     bAdd.onclick=()=>openFamilyChildModal(p.id,p.email,p.free_child_slots);
     leftOps.appendChild(bAdd);
 
+    const bStandby=el('button','sm soft','📥 备用队列 ('+(p.standby_queue_count||0)+')');
+    bStandby.title='追加待命子号 RT（仅需 RT，触发异常补号或提前刷新时自动推上台子）';
+    bStandby.onclick=()=>openFamilyStandbyModal(p);
+    leftOps.appendChild(bStandby);
+
+    if((p.standby_queue_count||0)>0){
+      const bPush=el('button','sm primary','🚀 推下一子号');
+      bPush.onclick=()=>pushStandbyChildNow(p);
+      leftOps.appendChild(bPush);
+    }
+
     const bVer=el('button','sm '+(p.needs_reset_verify?'primary':'soft'),'🔍 验全 29 模型');
     bVer.onclick=()=>openFamilyVerifyModal(p.id,p.email);
     leftOps.appendChild(bVer);
@@ -1547,6 +1796,8 @@ async function saveFamilyParent(){
       parent_rt:($('#famParentRT')?.value||'').trim(),
       note:($('#famNote')?.value||'').trim(),
       auto_verify_on_reset:Boolean($('#famAutoVerify')?.checked),
+      auto_onboard_bykey:Boolean($('#famAutoBykey')?.checked),
+      pre_refresh_lead_minutes:Number($('#famPreMin')?.value??-1),
     });
     if(!d.ok)throw new Error(d.error||'保存失败');
     $('#famEmail').value='';$('#famParentRT').value='';$('#famNote').value='';
@@ -1620,13 +1871,13 @@ async function runFamily29ModelVerify(){
 }
 
 async function checkFamilyResets(){
-  const b=$('#btnFamCheckResets');b.disabled=true;b.textContent='检测中…';
+  const b=$('#btnFamCheckResets');b.disabled=true;b.textContent='巡检中…';
   try{
     const d=await jpost('/api/local/family/check-resets',{});
-    toast('已检测 '+d.checked+' 个母号 · 发现 '+d.resets_found+' 个额度重置/周刷新'+(d.auto_verified?(' · 自动验模 '+d.auto_verified):''),'ok');
-    await loadFamilyOverview();
+    toast('已巡检 '+d.checked+' 个母号 · 重置 '+d.resets_found+' · 异常补号 '+(d.anomaly_replaced||0)+' · 提前上号 '+(d.pre_refresh_onboarded||0)+(d.auto_verified?(' · 自动验模 '+d.auto_verified):''),'ok');
+    await Promise.all([loadFamilyOverview(),loadPlatformState()]);
   }catch(e){toast(e.message,'err');}
-  b.disabled=false;b.textContent='🔄 检测全部母号重置/周刷新';
+  b.disabled=false;b.textContent='🔄 巡检存活 / 重置 / 自动补号';
 }
 
 async function triggerParentReset(p,kind){

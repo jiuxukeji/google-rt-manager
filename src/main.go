@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.0.1"
+const HelperVersion = "1.1.0"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -370,7 +370,8 @@ func main() {
 
 	mgr := newSessionManager(timeout, *proxy, *devMode, vault, *maxWindows)
 	pm := newPlatformManager(vault, *proxy)
-	fm := newFamilyManager(vault, pm, *proxy)
+	bykey := newBykeyClient(vault, *proxy)
+	fm := newFamilyManager(vault, pm, bykey, *proxy)
 	pm.Start()
 	var desktopWinPtr atomic.Pointer[DesktopAppWindow]
 
@@ -527,6 +528,7 @@ func main() {
 				"deleted":        vault.ListDeletedAccounts(),
 				"proxy":          vault.GetProxyConfigView(),
 				"oauth_client":   vault.GetOAuthClientView(),
+				"bykey":          vault.GetBykeyConfigView(),
 				"platform_stats": pm.buildPoolStats(),
 				"family_summary": map[string]any{
 					"total_parents":          famOv.TotalParents,
@@ -543,7 +545,198 @@ func main() {
 				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
 				return
 			}
-			writeJSON(w, r, http.StatusOK, fm.GetOverview())
+			ov := fm.GetOverview()
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":                        ov.OK,
+				"total_parents":             ov.TotalParents,
+				"total_max_child_slots":     ov.TotalMaxChildSlots,
+				"total_active_children":     ov.TotalActiveChildren,
+				"total_free_child_slots":    ov.TotalFreeChildSlots,
+				"total_runnable_pct":        ov.TotalRunnablePct,
+				"total_equivalent_children": ov.TotalEquivalentChilds,
+				"pending_verify_parents":    ov.PendingVerifyParents,
+				"ready_to_add_parents":      ov.ReadyToAddParents,
+				"unread_alerts":             ov.UnreadAlerts,
+				"parents":                   ov.Parents,
+				"alerts":                    ov.Alerts,
+				"bykey":                     vault.GetBykeyConfigView(),
+			})
+			return
+
+		case "/api/local/bykey/config":
+			if r.Method == http.MethodGet {
+				writeJSON(w, r, http.StatusOK, map[string]any{
+					"ok":     true,
+					"config": vault.GetBykeyConfigView(),
+				})
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+				return
+			}
+			var patch BykeyConfigPatch
+			if !readJSON(w, r, &patch) {
+				return
+			}
+			view, err := vault.SaveBykeyConfig(patch)
+			if err != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			bykey.InvalidateToken()
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "config": view})
+			return
+
+		case "/api/local/bykey/options":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var discard map[string]any
+			if !readJSON(w, r, &discard) {
+				return
+			}
+			opts := bykey.FetchIntakeOptions()
+			status := http.StatusOK
+			if !opts.OK {
+				status = http.StatusBadGateway
+			}
+			writeJSON(w, r, status, opts)
+			return
+
+		case "/api/local/bykey/submit-batch":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				Text         string `json:"text"`
+				DefaultProxy string `json:"default_proxy"`
+				DryRun       bool   `json:"dry_run"`
+			}
+			if !readJSONLimit(w, r, &body, 4<<20) {
+				return
+			}
+			parsed := parseRTBatchText(body.Text, "")
+			if len(parsed) == 0 {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "未识别到有效的 1// refresh_token，支持纯 RT、邮箱----RT 或 JSON 数组"})
+				return
+			}
+			var inputs []BykeyBatchItemInput
+			for _, it := range parsed {
+				inputs = append(inputs, BykeyBatchItemInput{
+					Email:        it.Email,
+					RefreshToken: it.RefreshToken,
+					ProxyURL:     strings.TrimSpace(body.DefaultProxy),
+				})
+			}
+			if body.DryRun {
+				outRows := make([]map[string]string, 0, len(inputs))
+				for _, in := range inputs {
+					em := strings.ToLower(strings.TrimSpace(in.Email))
+					if em == "" || !strings.Contains(em, "@") {
+						if at := agRtToAtLocal(in.RefreshToken, *proxy); at.OK && at.AccessToken != "" {
+							if rem, _, _ := fetchGoogleEmailFromAT(at.AccessToken, *proxy); rem != "" {
+								em = strings.ToLower(strings.TrimSpace(rem))
+							}
+						}
+					}
+					if em == "" {
+						continue
+					}
+					row := map[string]string{"email": em, "refresh_token": in.RefreshToken}
+					if in.ProxyURL != "" {
+						row["proxy_url"] = in.ProxyURL
+					}
+					outRows = append(outRows, row)
+				}
+				rawJSON, _ := json.MarshalIndent(outRows, "", "  ")
+				writeJSON(w, r, http.StatusOK, map[string]any{
+					"ok":          true,
+					"count":       len(outRows),
+					"export_json": string(rawJSON),
+				})
+				return
+			}
+			res := bykey.SubmitBatchChildRTs(inputs, body.DefaultProxy)
+			st := http.StatusOK
+			if !res.OK {
+				st = http.StatusBadGateway
+			}
+			writeJSON(w, r, st, res)
+			return
+
+		case "/api/local/family/standby/enqueue":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				ParentID string `json:"parent_id"`
+				Text     string `json:"text"`
+				Note     string `json:"note"`
+			}
+			if !readJSONLimit(w, r, &body, 2<<20) {
+				return
+			}
+			parsed := parseRTBatchText(body.Text, body.Note)
+			if len(parsed) == 0 {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "未识别到有效的 1// 子账号 RT（支持直接粘贴纯 RT、邮箱----RT 或 JSON）"})
+				return
+			}
+			var items []FamilyStandbyChild
+			for _, it := range parsed {
+				items = append(items, FamilyStandbyChild{
+					Email:        it.Email,
+					RefreshToken: it.RefreshToken,
+					Note:         it.Note,
+				})
+			}
+			added, total, err := vault.EnqueueFamilyStandbyChildren(strings.TrimSpace(body.ParentID), items)
+			if err != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "added": added, "queue_count": total})
+			return
+
+		case "/api/local/family/standby/clear":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				ParentID string `json:"parent_id"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			removed, err := vault.ClearFamilyStandbyQueue(strings.TrimSpace(body.ParentID))
+			if err != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+			return
+
+		case "/api/local/family/standby/push-now":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				ParentID string `json:"parent_id"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			res := fm.PushNextStandbyChild(strings.TrimSpace(body.ParentID), "手动触发推送备用子号", "manual_bykey_push")
+			st := http.StatusOK
+			if !res.OK {
+				st = http.StatusBadRequest
+			}
+			writeJSON(w, r, st, res)
 			return
 
 		case "/api/local/family/parent":
@@ -1208,6 +1401,57 @@ func main() {
 			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "account": acct})
 			return
 
+		case "/api/local/accounts/health-all":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var discard map[string]any
+			if !readJSON(w, r, &discard) {
+				return
+			}
+			list := vault.ListAccounts(false)
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 5)
+			var aliveCnt, bannedCnt, kickedCnt, valCnt, revokedCnt int64
+			for _, item := range list {
+				wg.Add(1)
+				go func(id, tierTag string) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					full, ok := vault.GetAccount(id)
+					if !ok || full.Deleted || full.RefreshToken == "" {
+						return
+					}
+					snap := agCheckAccountHealthLocal(full.RefreshToken, tierTag, *proxy, true)
+					_, _ = vault.UpdateAccountHealth(id, snap)
+					switch snap.LivenessStatus {
+					case "alive", "exhausted_5h", "exhausted_weekly":
+						atomic.AddInt64(&aliveCnt, 1)
+					case "banned":
+						atomic.AddInt64(&bannedCnt, 1)
+					case "kicked_from_family":
+						atomic.AddInt64(&kickedCnt, 1)
+					case "validation_required":
+						atomic.AddInt64(&valCnt, 1)
+					case "revoked":
+						atomic.AddInt64(&revokedCnt, 1)
+					}
+				}(item.ID, item.TierTag)
+			}
+			wg.Wait()
+			writeJSON(w, r, http.StatusOK, map[string]any{
+				"ok":                  true,
+				"total":               len(list),
+				"alive":               aliveCnt,
+				"banned":              bannedCnt,
+				"kicked_from_family":  kickedCnt,
+				"validation_required": valCnt,
+				"revoked":             revokedCnt,
+			})
+			return
+
 		case "/api/local/accounts/refresh-all":
 			if r.Method != http.MethodPost {
 				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
@@ -1442,6 +1686,20 @@ func main() {
 						hist = []LocalModelVerification{}
 					}
 					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "history": hist})
+					return
+
+				case "health":
+					var discard map[string]any
+					if !readJSON(w, r, &discard) {
+						return
+					}
+					if acct.Deleted || acct.RefreshToken == "" {
+						writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "该账号已移除"})
+						return
+					}
+					snap := agCheckAccountHealthLocal(acct.RefreshToken, acct.TierTag, *proxy, true)
+					_, _ = vault.UpdateAccountHealth(id, snap)
+					writeJSON(w, r, http.StatusOK, snap)
 					return
 
 				case "quota":

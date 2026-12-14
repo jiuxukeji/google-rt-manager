@@ -177,7 +177,7 @@ func (pm *PlatformManager) VerifyAPIKey(r *http.Request) bool {
 
 func fetchQuotaMetricsLocal(client *http.Client, accessToken string) quotaSnapshot {
 	var snap quotaSnapshot
-	for _, base := range []string{agCloudBase, "https://cloudcode-pa.googleapis.com"} {
+	for _, base := range agQuotaEndpoints {
 		st, raw, err := agPostJSON(client, base+"/v1internal:retrieveUserQuotaSummary", accessToken, map[string]any{})
 		if err != nil || st < 200 || st >= 300 {
 			continue

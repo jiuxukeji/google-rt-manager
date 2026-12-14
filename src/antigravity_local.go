@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,8 +28,17 @@ const (
 	agOAuthUserinfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
 	agOAuthRevokeURL   = "https://oauth2.googleapis.com/revoke"
 	agCloudBase        = "https://daily-cloudcode-pa.googleapis.com"
+	agCloudSandboxBase = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+	agCloudProdBase    = "https://cloudcode-pa.googleapis.com"
 	agUserAgent        = "antigravity/1.0"
 )
+
+var agQuotaEndpoints = []string{agCloudBase, agCloudSandboxBase}
+
+var agBanProbeEndpoints = []string{
+	agCloudBase + "/v1internal:generateContent",
+	agCloudProdBase + "/v1internal:generateContent",
+}
 
 var (
 	agOAuthCfgMu          sync.RWMutex
@@ -387,29 +397,286 @@ func agVerifyRtLocal(rt, proxyURL string) map[string]any {
 	}
 }
 
-func agCollectQuotaLocal(rt, proxyURL string) map[string]any {
+type ModelQuotaItem struct {
+	ModelID        string  `json:"model_id"`
+	Group          string  `json:"group"` // claude_3p|gemini_pro|gemini_flash|image|other
+	RemainingPct   float64 `json:"remaining_pct"`
+	ResetTime      string  `json:"reset_time,omitempty"`
+	ResetInMinutes *int    `json:"reset_in_minutes,omitempty"`
+}
+
+type AccountHealthSnapshot struct {
+	OK                   bool             `json:"ok"`
+	CheckedAt            string           `json:"checked_at"`
+	LivenessStatus       string           `json:"liveness_status"` // alive|banned|validation_required|kicked_from_family|revoked|exhausted_5h|exhausted_weekly|network_error|unknown
+	LivenessLabel        string           `json:"liveness_label"`
+	LivenessDetail       string           `json:"liveness_detail,omitempty"`
+	ValidationURL        string           `json:"validation_url,omitempty"`
+	Email                string           `json:"email,omitempty"`
+	Tier                 string           `json:"tier,omitempty"`
+	PaidTier             string           `json:"paid_tier,omitempty"`
+	CurrentTier          string           `json:"current_tier,omitempty"`
+	IsPaidFamilyActive   bool             `json:"is_paid_family_active"`
+	Project              string           `json:"project,omitempty"`
+	Quota5hPct           *float64         `json:"quota_5h_pct,omitempty"`
+	Quota5hResetAt       string           `json:"quota_5h_reset_at,omitempty"`
+	Quota5hRemainMin     *int             `json:"quota_5h_remain_min,omitempty"`
+	QuotaWeeklyPct       *float64         `json:"quota_weekly_pct,omitempty"`
+	QuotaWeeklyResetAt   string           `json:"quota_weekly_reset_at,omitempty"`
+	QuotaWeeklyRemainMin *int             `json:"quota_weekly_remain_min,omitempty"`
+	ClaudePct            *float64         `json:"claude_pct,omitempty"`
+	ClaudeResetAt        string           `json:"claude_reset_at,omitempty"`
+	GeminiProPct         *float64         `json:"gemini_pro_pct,omitempty"`
+	GeminiProResetAt     string           `json:"gemini_pro_reset_at,omitempty"`
+	GeminiFlashPct       *float64         `json:"gemini_flash_pct,omitempty"`
+	Models               []ModelQuotaItem `json:"models,omitempty"`
+	Buckets              []map[string]any `json:"buckets,omitempty"`
+	NetworkErr           bool             `json:"network_err,omitempty"`
+	Error                string           `json:"error,omitempty"`
+}
+
+func computeResetRemainingMinutes(resetISO string, now time.Time) *int {
+	s := strings.TrimSpace(resetISO)
+	if s == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return nil
+		}
+	}
+	diff := t.Sub(now)
+	mins := int(diff.Minutes())
+	if diff > 0 && diff%time.Minute > 0 {
+		mins++
+	}
+	if mins < 0 {
+		mins = 0
+	}
+	return &mins
+}
+
+func isPaidTierName(tier string) bool {
+	l := strings.ToLower(strings.TrimSpace(tier))
+	return strings.Contains(l, "ultra") || strings.Contains(l, "pro")
+}
+
+func classifyModelGroup(modelID string) string {
+	l := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.Contains(l, "claude") || strings.Contains(l, "gpt") || strings.Contains(l, "3p"):
+		return "claude_3p"
+	case strings.Contains(l, "image") || strings.Contains(l, "imagen"):
+		return "image"
+	case strings.Contains(l, "flash") || strings.Contains(l, "lite"):
+		return "gemini_flash"
+	case strings.Contains(l, "gemini") || strings.Contains(l, "neon") || strings.Contains(l, "carbon"):
+		return "gemini_pro"
+	default:
+		return "other"
+	}
+}
+
+func classifyBanProbeResponse(status int, body string) (outcome, detail, validationURL string) {
+	if status >= 200 && status < 300 {
+		if strings.Contains(body, `"candidates"`) {
+			return "not_banned", "", ""
+		}
+		return "unknown", "", ""
+	}
+	if status != http.StatusForbidden {
+		return "unknown", "", ""
+	}
+	low := strings.ToLower(body)
+	if strings.Contains(low, "validation_required") || strings.Contains(low, "validation_url") ||
+		strings.Contains(low, "verify your account") || strings.Contains(low, "further action is required") {
+		var errObj struct {
+			Error struct {
+				Message string `json:"message"`
+				Details []struct {
+					Metadata struct {
+						ValidationURL string `json:"validation_url"`
+					} `json:"metadata"`
+				} `json:"details"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal([]byte(body), &errObj)
+		vurl := ""
+		for _, d := range errObj.Error.Details {
+			if strings.HasPrefix(strings.ToLower(d.Metadata.ValidationURL), "https://") {
+				vurl = d.Metadata.ValidationURL
+				break
+			}
+		}
+		msg := errObj.Error.Message
+		if msg == "" {
+			msg = "账号需要人工完成 Google 安全验证（非永久封禁）"
+		}
+		return "validation_required", msg, vurl
+	}
+	for _, kw := range []string{"tos_violation", "terms of service", "account suspended", "account disabled", "has been disabled", "abuse", "banned", "3501"} {
+		if strings.Contains(low, kw) {
+			return "banned", fmt.Sprintf("数据面推理探针 403 确认封禁/禁用 (%s)", kw), ""
+		}
+	}
+	return "unknown", "", ""
+}
+
+func probeAccountBanLocal(client *http.Client, accessToken, projectID string) (outcome, detail, validationURL string) {
+	reqBody := map[string]any{
+		"model":   "gemini-3-flash",
+		"project": projectID,
+		"request": map[string]any{
+			"contents": []map[string]any{
+				{"role": "user", "parts": []map[string]string{{"text": "hi"}}},
+			},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": 1,
+			},
+		},
+	}
+	rawPayload, _ := json.Marshal(reqBody)
+	for _, ep := range agBanProbeEndpoints {
+		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(rawPayload))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", agUserAgent)
+		req.Header.Set("Connection", "close")
+		req.Close = true
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		out, det, vurl := classifyBanProbeResponse(resp.StatusCode, string(raw))
+		if out == "banned" || out == "not_banned" || out == "validation_required" {
+			return out, det, vurl
+		}
+	}
+	return "unknown", "", ""
+}
+
+func livenessStatusLabel(st string) string {
+	switch st {
+	case "alive":
+		return "真存活"
+	case "banned":
+		return "已封禁/禁用"
+	case "validation_required":
+		return "需人工验证锁"
+	case "kicked_from_family":
+		return "已踢出家庭组"
+	case "revoked":
+		return "RT 已吊销"
+	case "exhausted_5h":
+		return "5H 额度耗尽"
+	case "exhausted_weekly":
+		return "周额度耗尽"
+	case "network_error":
+		return "网络波动"
+	default:
+		return "未知"
+	}
+}
+
+func agCheckAccountHealthLocal(rt, expectedPaidTier, proxyURL string, runDataPlaneProbe bool) AccountHealthSnapshot {
+	now := time.Now().UTC()
+	snap := AccountHealthSnapshot{
+		CheckedAt:      now.Format(time.RFC3339),
+		LivenessStatus: "unknown",
+		LivenessLabel:  "未知",
+	}
+
 	atRes := agRtToAtLocal(rt, proxyURL)
 	if !atRes.OK {
-		return map[string]any{"ok": false, "error": atRes.Error, "detail": atRes.Detail}
+		if atRes.Revoked {
+			snap.LivenessStatus = "revoked"
+			snap.LivenessLabel = livenessStatusLabel("revoked")
+			snap.LivenessDetail = atRes.Error
+			snap.Error = atRes.Error
+			return snap
+		}
+		snap.NetworkErr = true
+		snap.LivenessStatus = "network_error"
+		snap.LivenessLabel = livenessStatusLabel("network_error")
+		snap.LivenessDetail = atRes.Error
+		snap.Error = atRes.Error
+		return snap
 	}
+
 	client := newLocalOutboundHTTPClient(proxyURL, 16*time.Second)
-	tier, project := "", ""
-	if st, raw, err := agPostJSON(client, agCloudBase+"/v1internal:loadCodeAssist", atRes.AccessToken, map[string]any{
-		"metadata": map[string]string{"pluginType": "GEMINI", "ideType": "ANTIGRAVITY"},
-	}); err == nil && st >= 200 && st < 300 {
+	if em, _, _ := fetchGoogleEmailFromAT(atRes.AccessToken, proxyURL); em != "" {
+		snap.Email = strings.ToLower(strings.TrimSpace(em))
+	}
+
+	for _, base := range []string{agCloudBase, agCloudSandboxBase, agCloudProdBase} {
+		st, raw, err := agPostJSON(client, base+"/v1internal:loadCodeAssist", atRes.AccessToken, map[string]any{
+			"metadata": map[string]string{"pluginType": "GEMINI", "ideType": "ANTIGRAVITY"},
+		})
+		if err != nil {
+			continue
+		}
+		if st == http.StatusForbidden {
+			out, det, vurl := classifyBanProbeResponse(st, string(raw))
+			if out == "validation_required" {
+				snap.LivenessStatus = "validation_required"
+				snap.LivenessLabel = livenessStatusLabel("validation_required")
+				snap.LivenessDetail = det
+				snap.ValidationURL = vurl
+			} else if out == "banned" {
+				snap.LivenessStatus = "banned"
+				snap.LivenessLabel = livenessStatusLabel("banned")
+				snap.LivenessDetail = det
+			}
+			break
+		}
+		if st < 200 || st >= 300 {
+			continue
+		}
 		var d struct {
 			CurrentTier             *struct{ ID string } `json:"currentTier"`
+			PaidTier                *struct{ ID string } `json:"paidTier"`
 			CloudAICompanionProject string               `json:"cloudaicompanionProject"`
+			IneligibleTiers         []struct {
+				ReasonCode    string `json:"reasonCode"`
+				ReasonMessage string `json:"reasonMessage"`
+				ValidationURL string `json:"validationUrl"`
+			} `json:"ineligibleTiers"`
 		}
 		if json.Unmarshal(raw, &d) == nil {
 			if d.CurrentTier != nil {
-				tier = d.CurrentTier.ID
+				snap.CurrentTier = strings.TrimSpace(d.CurrentTier.ID)
 			}
-			project = d.CloudAICompanionProject
+			if d.PaidTier != nil {
+				snap.PaidTier = strings.TrimSpace(d.PaidTier.ID)
+			}
+			snap.Tier = snap.PaidTier
+			if snap.Tier == "" {
+				snap.Tier = snap.CurrentTier
+			}
+			snap.IsPaidFamilyActive = isPaidTierName(snap.PaidTier) || isPaidTierName(snap.CurrentTier)
+			snap.Project = strings.TrimSpace(d.CloudAICompanionProject)
+			if snap.Tier == "" && len(d.IneligibleTiers) > 0 {
+				f := d.IneligibleTiers[0]
+				if strings.Contains(strings.ToUpper(f.ReasonCode), "VALIDATION") || f.ValidationURL != "" {
+					snap.LivenessStatus = "validation_required"
+					snap.LivenessLabel = livenessStatusLabel("validation_required")
+					snap.ValidationURL = strings.TrimSpace(f.ValidationURL)
+					snap.LivenessDetail = strings.TrimSpace(f.ReasonCode + ": " + f.ReasonMessage)
+				}
+			}
+			break
 		}
 	}
+
 	var buckets []map[string]any
-	for _, base := range []string{agCloudBase, "https://cloudcode-pa.googleapis.com"} {
+	for _, base := range agQuotaEndpoints {
 		st, raw, err := agPostJSON(client, base+"/v1internal:retrieveUserQuotaSummary", atRes.AccessToken, map[string]any{})
 		if err != nil || st < 200 || st >= 300 {
 			continue
@@ -446,6 +713,55 @@ func agCollectQuotaLocal(rt, proxyURL string) map[string]any {
 						"remainingFraction": b.RemainingFraction,
 						"resetTime":         b.ResetTime,
 					})
+					if b.RemainingFraction != nil {
+						pct := math.Round(*b.RemainingFraction*1000) / 10
+						winLow := strings.ToLower(b.Window + " " + b.BucketID + " " + gname)
+						isWeekly := strings.Contains(winLow, "week") || strings.Contains(winLow, "7d") || strings.Contains(winLow, "168h")
+						is5h := strings.Contains(winLow, "5h") || strings.Contains(winLow, "5_hour") || strings.Contains(winLow, "five") || strings.Contains(winLow, "short")
+						if !isWeekly && !is5h && b.ResetTime != "" {
+							if rtTime, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
+								if rtTime.Sub(now) > 12*time.Hour {
+									isWeekly = true
+								} else {
+									is5h = true
+								}
+							}
+						}
+						if isWeekly {
+							if snap.QuotaWeeklyPct == nil || pct < *snap.QuotaWeeklyPct {
+								v := pct
+								snap.QuotaWeeklyPct = &v
+								if b.ResetTime != "" {
+									snap.QuotaWeeklyResetAt = b.ResetTime
+								}
+							}
+						} else {
+							if snap.Quota5hPct == nil || pct < *snap.Quota5hPct {
+								v := pct
+								snap.Quota5hPct = &v
+								if b.ResetTime != "" {
+									snap.Quota5hResetAt = b.ResetTime
+								}
+							}
+						}
+						if strings.Contains(winLow, "3p") || strings.Contains(winLow, "claude") || strings.Contains(winLow, "gpt") {
+							if snap.ClaudePct == nil || pct < *snap.ClaudePct {
+								v := pct
+								snap.ClaudePct = &v
+								if b.ResetTime != "" {
+									snap.ClaudeResetAt = b.ResetTime
+								}
+							}
+						} else if strings.Contains(winLow, "gemini") {
+							if snap.GeminiProPct == nil || pct < *snap.GeminiProPct {
+								v := pct
+								snap.GeminiProPct = &v
+								if b.ResetTime != "" {
+									snap.GeminiProResetAt = b.ResetTime
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -456,12 +772,152 @@ func agCollectQuotaLocal(rt, proxyURL string) map[string]any {
 	if buckets == nil {
 		buckets = []map[string]any{}
 	}
+	snap.Buckets = buckets
+
+	for _, base := range agQuotaEndpoints {
+		body := map[string]any{}
+		if snap.Project != "" {
+			body["project"] = snap.Project
+		}
+		st, raw, err := agPostJSON(client, base+"/v1internal:fetchAvailableModels", atRes.AccessToken, body)
+		if err != nil || st < 200 || st >= 300 {
+			continue
+		}
+		var d struct {
+			Models map[string]struct {
+				QuotaInfo *struct {
+					RemainingFraction *float64 `json:"remainingFraction"`
+					ResetTime         string   `json:"resetTime"`
+				} `json:"quotaInfo"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(raw, &d) == nil && len(d.Models) > 0 {
+			var modelItems []ModelQuotaItem
+			for mid, info := range d.Models {
+				if info.QuotaInfo == nil || info.QuotaInfo.RemainingFraction == nil {
+					continue
+				}
+				pct := math.Round(*info.QuotaInfo.RemainingFraction*1000) / 10
+				grp := classifyModelGroup(mid)
+				remMin := computeResetRemainingMinutes(info.QuotaInfo.ResetTime, now)
+				modelItems = append(modelItems, ModelQuotaItem{
+					ModelID:        mid,
+					Group:          grp,
+					RemainingPct:   pct,
+					ResetTime:      info.QuotaInfo.ResetTime,
+					ResetInMinutes: remMin,
+				})
+				switch grp {
+				case "claude_3p":
+					if snap.ClaudePct == nil || pct < *snap.ClaudePct {
+						v := pct
+						snap.ClaudePct = &v
+						if info.QuotaInfo.ResetTime != "" {
+							snap.ClaudeResetAt = info.QuotaInfo.ResetTime
+						}
+					}
+				case "gemini_pro":
+					if snap.GeminiProPct == nil || pct < *snap.GeminiProPct {
+						v := pct
+						snap.GeminiProPct = &v
+						if info.QuotaInfo.ResetTime != "" {
+							snap.GeminiProResetAt = info.QuotaInfo.ResetTime
+						}
+					}
+				case "gemini_flash":
+					if snap.GeminiFlashPct == nil || pct < *snap.GeminiFlashPct {
+						v := pct
+						snap.GeminiFlashPct = &v
+					}
+				}
+				if info.QuotaInfo.ResetTime != "" {
+					if rtTime, err := time.Parse(time.RFC3339, info.QuotaInfo.ResetTime); err == nil && rtTime.Sub(now) <= 6*time.Hour {
+						if snap.Quota5hResetAt == "" || info.QuotaInfo.ResetTime < snap.Quota5hResetAt {
+							snap.Quota5hResetAt = info.QuotaInfo.ResetTime
+						}
+						if snap.Quota5hPct == nil || pct < *snap.Quota5hPct {
+							v := pct
+							snap.Quota5hPct = &v
+						}
+					}
+				}
+			}
+			snap.Models = modelItems
+			break
+		}
+	}
+
+	snap.Quota5hRemainMin = computeResetRemainingMinutes(snap.Quota5hResetAt, now)
+	snap.QuotaWeeklyRemainMin = computeResetRemainingMinutes(snap.QuotaWeeklyResetAt, now)
+
+	if snap.LivenessStatus == "unknown" && runDataPlaneProbe {
+		out, det, vurl := probeAccountBanLocal(client, atRes.AccessToken, snap.Project)
+		switch out {
+		case "banned":
+			snap.LivenessStatus = "banned"
+			snap.LivenessDetail = det
+		case "validation_required":
+			snap.LivenessStatus = "validation_required"
+			snap.LivenessDetail = det
+			snap.ValidationURL = vurl
+		case "not_banned":
+			snap.LivenessStatus = "alive"
+		}
+	}
+
+	if snap.LivenessStatus != "banned" && snap.LivenessStatus != "validation_required" && isPaidTierName(expectedPaidTier) && !snap.IsPaidFamilyActive {
+		snap.LivenessStatus = "kicked_from_family"
+		snap.LivenessDetail = fmt.Sprintf("预期家庭组付费档位 (%s)，当前档位已降级为 %q（疑似被踢出家庭组或订阅失效）", expectedPaidTier, snap.Tier)
+	}
+
+	if snap.LivenessStatus == "unknown" || snap.LivenessStatus == "alive" {
+		if snap.QuotaWeeklyPct != nil && *snap.QuotaWeeklyPct <= 1.0 {
+			snap.LivenessStatus = "exhausted_weekly"
+			snap.LivenessDetail = "周额度已耗尽"
+		} else if snap.Quota5hPct != nil && *snap.Quota5hPct <= 1.0 {
+			snap.LivenessStatus = "exhausted_5h"
+			snap.LivenessDetail = "当前 5H 额度已耗尽，等待刷新"
+		} else {
+			snap.LivenessStatus = "alive"
+		}
+	}
+
+	snap.LivenessLabel = livenessStatusLabel(snap.LivenessStatus)
+	snap.OK = true
+	return snap
+}
+
+func agCollectQuotaLocal(rt, proxyURL string) map[string]any {
+	snap := agCheckAccountHealthLocal(rt, "", proxyURL, true)
+	if !snap.OK {
+		return map[string]any{
+			"ok":              false,
+			"error":           snap.Error,
+			"liveness_status": snap.LivenessStatus,
+			"liveness_label":  snap.LivenessLabel,
+		}
+	}
 	return map[string]any{
-		"ok":      true,
-		"at":      time.Now().UTC().Format(time.RFC3339),
-		"buckets": buckets,
-		"tier":    tier,
-		"project": project,
+		"ok":                    true,
+		"at":                    snap.CheckedAt,
+		"health":                snap,
+		"buckets":               snap.Buckets,
+		"models":                snap.Models,
+		"tier":                  snap.Tier,
+		"paid_tier":             snap.PaidTier,
+		"project":               snap.Project,
+		"quota_5h_pct":          snap.Quota5hPct,
+		"quota_5h_reset_at":     snap.Quota5hResetAt,
+		"quota_5h_remain_min":   snap.Quota5hRemainMin,
+		"quota_weekly_pct":      snap.QuotaWeeklyPct,
+		"quota_weekly_reset_at": snap.QuotaWeeklyResetAt,
+		"claude_pct":            snap.ClaudePct,
+		"gemini_pro_pct":        snap.GeminiProPct,
+		"gemini_flash_pct":      snap.GeminiFlashPct,
+		"liveness_status":       snap.LivenessStatus,
+		"liveness_label":        snap.LivenessLabel,
+		"liveness_detail":       snap.LivenessDetail,
+		"validation_url":        snap.ValidationURL,
 	}
 }
 

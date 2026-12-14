@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>google转发管理 v1.0.1 · 开源免费无限版 (HTML + EXE)</title>
+  <title>google转发管理 v1.1.0 · 开源免费无限版 (HTML + EXE)</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230ea5e9'/%3E%3Cstop offset='1' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M32 13L13 22.5L32 32L51 22.5L32 13Z' fill='none' stroke='%23ffffff' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M13 41.5L32 51L51 41.5M13 32L32 41.5L51 32' fill='none' stroke='%23e0f2fe' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <style>
     :root{
@@ -106,7 +106,7 @@
         </svg>
       </div>
       <div class="brand">
-        <h1>google<span>转发管理</span> <span class="pill">v1.0.1 MIT</span></h1>
+        <h1>google<span>转发管理</span> <span class="pill">v1.1.0 MIT</span></h1>
         <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
       </div>
     </div>
@@ -125,7 +125,7 @@
         <span>🗄️ 本地 RT 资产库</span><span class="cnt" id="cntVault">0</span>
       </button>
       <button data-tab="desktop" onclick="switchTab('desktop')">
-        <span>💻 开源免费 EXE 全能版</span><span class="cnt">v1.0.1</span>
+        <span>💻 开源免费 EXE 全能版</span><span class="cnt">v1.1.0</span>
       </button>
     </nav>
     <div class="sb-foot">
@@ -278,6 +278,7 @@
             <h3>🗄️ 本地 RT 资产库 <span class="subtag">保存在当前浏览器 localStorage · 支持一键导出 CLIProxyAPI JSON / CSV</span></h3>
             <div class="acts">
               <button class="pri sm" onclick="manualImportVault()">+ 手动导入 RT</button>
+              <button class="gold sm" onclick="exportBykeyBatchJson()">导出 agy.bykey.ai 批量 JSON</button>
               <button class="ok sm" onclick="exportCLIProxy()">导出 CLIProxyAPI JSON</button>
               <button class="sm" onclick="exportVaultCsv()">导出 CSV</button>
               <button class="danger sm" onclick="clearVault()">清空全部</button>
@@ -330,7 +331,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1</div>
     </main>
 
     <footer class="statusbar">
-      <span>google转发管理 v1.0.1 开源免费无限版 (MIT License) · ∞ 无限制自动并发 · 直连代理 IP · 纯本地零上传</span>
+      <span>google转发管理 v1.1.0 开源免费无限版 (MIT License) · ∞ 无限制自动并发 · 直连代理 IP · 5H 倒计时与自动补号</span>
       <span class="mono" id="sbMode">HTML Standalone Mode</span>
     </footer>
   </div>
@@ -756,6 +757,14 @@ function manualImportVault(){
 }
 function delVault(i){const l=loadVault();l.splice(i,1);localStorage.setItem(VAULT_KEY,JSON.stringify(l));renderVault();}
 function clearVault(){if(!confirm('清空当前浏览器本地 RT 资产库？'))return;localStorage.removeItem(VAULT_KEY);renderVault();}
+function exportBykeyBatchJson(){
+  const list=loadVault().map(x=>({email:x.email,refresh_token:x.refresh_token}));
+  if(!list.length){toast('本地 RT 资产库为空','err');return;}
+  const txt=JSON.stringify(list,null,2);
+  copyText(txt,'已复制 '+list.length+' 条 agy.bykey.ai 标准批量 JSON（无需密码与 2FA）');
+  const blob=new Blob([txt],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='agy-bykey-batch-accounts.json';a.click();
+}
 function exportCLIProxy(){
   const cfg=getOAuthCfg();
   const list=loadVault().map(x=>({type:'antigravity',email:x.email,refresh_token:x.refresh_token,client_id:cfg.client_id||'',client_secret:cfg.client_secret||'',note:x.note}));

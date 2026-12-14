@@ -19,9 +19,15 @@ type FamilyParentView struct {
 	ParentRTPreview        string                    `json:"parent_rt_preview,omitempty"`
 	Status                 string                    `json:"status"`
 	AutoVerifyOnReset      bool                      `json:"auto_verify_on_reset"`
+	AutoOnboardBykey       bool                      `json:"auto_onboard_bykey"`
+	PreRefreshLeadMinutes  int                       `json:"pre_refresh_lead_minutes"`
+	EffectivePreRefreshMin int                       `json:"effective_pre_refresh_min"`
+	StandbyQueueCount      int                       `json:"standby_queue_count"`
+	StandbyQueuePreview    []FamilyStandbyChildView  `json:"standby_queue_preview,omitempty"`
 	ParentQuota5hPct       *float64                  `json:"parent_quota_5h_pct,omitempty"`
 	ParentQuotaWeeklyPct   *float64                  `json:"parent_quota_weekly_pct,omitempty"`
 	Next5hResetAt          string                    `json:"next_5h_reset_at,omitempty"`
+	Next5hRemainMin        *int                      `json:"next_5h_remain_min,omitempty"`
 	NextWeeklyResetAt      string                    `json:"next_weekly_reset_at,omitempty"`
 	LastResetKind          string                    `json:"last_reset_kind,omitempty"`
 	LastResetAt            string                    `json:"last_reset_at,omitempty"`
@@ -68,16 +74,19 @@ type FamilyOverview struct {
 type FamilyManager struct {
 	vault    *LocalVault
 	pm       *PlatformManager
+	bykey    *BykeyClient
 	cliProxy string
 
-	// Testable hook for deterministic 29-model verification tests (nil in production -> calls agVerifyModelsLocal)
+	// Testable hooks for deterministic unit/acceptance tests (nil in production)
 	verifyModelsHook func(rt, mode string) agVerifyModelsResult
+	healthCheckHook  func(rt, expectedPaidTier string) AccountHealthSnapshot
 }
 
-func newFamilyManager(vault *LocalVault, pm *PlatformManager, cliProxy string) *FamilyManager {
+func newFamilyManager(vault *LocalVault, pm *PlatformManager, bykey *BykeyClient, cliProxy string) *FamilyManager {
 	fm := &FamilyManager{
 		vault:    vault,
 		pm:       pm,
+		bykey:    bykey,
 		cliProxy: cliProxy,
 	}
 	if pm != nil {
@@ -185,6 +194,26 @@ func (fm *FamilyManager) ComputeParentView(p FamilyParentAccount, allPool []Plat
 		prompt = fmt.Sprintf("当前 %d/%d 个在役子号正在跑付（本周期已用完 %d 个，在役还剩 %.0f%% 额度），待跑完下线后自动更新状态。", activeCnt, maxC, cycleRetired, activeRemPct)
 	}
 
+	bykeyCfg := fm.vault.GetBykeyConfigSecret()
+	effLead := p.PreRefreshLeadMinutes
+	if effLead < 0 {
+		effLead = bykeyCfg.DefaultPreRefreshMin
+	}
+	var standbyViews []FamilyStandbyChildView
+	for i, sc := range p.StandbyChildQueue {
+		if i >= 20 {
+			break
+		}
+		standbyViews = append(standbyViews, FamilyStandbyChildView{
+			ID:        sc.ID,
+			Email:     sc.Email,
+			RTPreview: sc.RTPreview,
+			Note:      sc.Note,
+			AddedAt:   sc.AddedAt,
+		})
+	}
+	next5hMin := computeResetRemainingMinutes(p.Next5hResetAt, time.Now().UTC())
+
 	return FamilyParentView{
 		ID:                     p.ID,
 		Email:                  p.Email,
@@ -195,9 +224,15 @@ func (fm *FamilyManager) ComputeParentView(p FamilyParentAccount, allPool []Plat
 		ParentRTPreview:        p.ParentRTPreview,
 		Status:                 p.Status,
 		AutoVerifyOnReset:      p.AutoVerifyOnReset,
+		AutoOnboardBykey:       p.AutoOnboardBykey,
+		PreRefreshLeadMinutes:  p.PreRefreshLeadMinutes,
+		EffectivePreRefreshMin: effLead,
+		StandbyQueueCount:      len(p.StandbyChildQueue),
+		StandbyQueuePreview:    standbyViews,
 		ParentQuota5hPct:       p.ParentQuota5hPct,
 		ParentQuotaWeeklyPct:   p.ParentQuotaWeeklyPct,
 		Next5hResetAt:          p.Next5hResetAt,
+		Next5hRemainMin:        next5hMin,
 		NextWeeklyResetAt:      p.NextWeeklyResetAt,
 		LastResetKind:          p.LastResetKind,
 		LastResetAt:            p.LastResetAt,
@@ -523,18 +558,187 @@ func (fm *FamilyManager) OnDisposableChildRetired(oldAcct *PlatformPoolAccount, 
 }
 
 type FamilyResetCheckResult struct {
-	OK           bool     `json:"ok"`
-	Checked      int      `json:"checked"`
-	ResetsFound  int      `json:"resets_found"`
-	AutoVerified int      `json:"auto_verified"`
-	ResetParents []string `json:"reset_parents"`
+	OK                 bool     `json:"ok"`
+	Checked            int      `json:"checked"`
+	ResetsFound        int      `json:"resets_found"`
+	AutoVerified       int      `json:"auto_verified"`
+	AnomalyReplaced    int      `json:"anomaly_replaced"`
+	PreRefreshOnboard  int      `json:"pre_refresh_onboarded"`
+	ResetParents       []string `json:"reset_parents"`
+	AutoOnboardDetails []string `json:"auto_onboard_details,omitempty"`
 }
 
-// CheckResetsNow scans all active parents for 5h quota resets or weekly quota refreshes
-// (via BOTH timestamp crossing AND live quota jump detection), emitting `reset_verify_required` alerts!
+func (fm *FamilyManager) checkChildHealth(rt, expectedPaidTier string) AccountHealthSnapshot {
+	if fm.healthCheckHook != nil {
+		return fm.healthCheckHook(rt, expectedPaidTier)
+	}
+	return agCheckAccountHealthLocal(rt, expectedPaidTier, fm.cliProxy, true)
+}
+
+type PushStandbyChildResult struct {
+	OK           bool                   `json:"ok"`
+	ParentID     string                 `json:"parent_id"`
+	Email        string                 `json:"email,omitempty"`
+	BykeyPushed  bool                   `json:"bykey_pushed,omitempty"`
+	BykeyJobID   string                 `json:"bykey_job_id,omitempty"`
+	BykeyAcctID  string                 `json:"bykey_account_id,omitempty"`
+	QueueLeft    int                    `json:"queue_left"`
+	Message      string                 `json:"message,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+}
+
+// PushNextStandbyChild pops the next healthy standby child RT under parentID, registers it as active
+// in the local pool, and submits {"email","refresh_token"} to agy.bykey.ai when enabled!
+func (fm *FamilyManager) PushNextStandbyChild(parentID, triggerReason, triggerTag string) PushStandbyChildResult {
+	parent, ok := fm.vault.GetFamilyParent(strings.TrimSpace(parentID))
+	if !ok {
+		return PushStandbyChildResult{OK: false, Error: "母账号不存在"}
+	}
+	bykeyCfg := fm.vault.GetBykeyConfigSecret()
+	expectedTier := parent.TierLabel
+	if expectedTier == "" {
+		expectedTier = "ultra"
+	}
+
+	var skippedMsgs []string
+	for attempt := 0; attempt < 20; attempt++ {
+		cand, left, err := fm.vault.PopNextFamilyStandbyChild(parent.ID)
+		if err != nil {
+			return PushStandbyChildResult{OK: false, ParentID: parent.ID, Error: err.Error()}
+		}
+		if cand == nil {
+			errMsg := fmt.Sprintf("母号 %s 的备用子号 RT 队列已空，无法自动上号", parent.Email)
+			if len(skippedMsgs) > 0 {
+				errMsg += "（此前跳过失效备用号：" + strings.Join(skippedMsgs, "; ") + "）"
+			}
+			fm.vault.AddFamilyAlert(FamilyAlert{
+				ParentID:    parent.ID,
+				ParentEmail: parent.Email,
+				AlertType:   "standby_queue_empty",
+				Severity:    "warn",
+				Title:       fmt.Sprintf("⚠ 母号 %s 备用子号队列已空，请补充 RT", parent.Email),
+				Message:     errMsg,
+			})
+			return PushStandbyChildResult{OK: false, ParentID: parent.ID, QueueLeft: 0, Error: errMsg}
+		}
+
+		// Verify child liveness BEFORE onboarding (skip banned / kicked / revoked RTs in queue!)
+		health := fm.checkChildHealth(cand.RefreshToken, expectedTier)
+		if !health.NetworkErr && (health.LivenessStatus == "banned" || health.LivenessStatus == "kicked_from_family" || health.LivenessStatus == "revoked" || health.LivenessStatus == "validation_required") {
+			skippedMsgs = append(skippedMsgs, fmt.Sprintf("%s(%s)", cand.RTPreview, health.LivenessLabel))
+			continue
+		}
+
+		em := strings.ToLower(strings.TrimSpace(health.Email))
+		if em == "" {
+			em = strings.ToLower(strings.TrimSpace(cand.Email))
+		}
+		note := cand.Note
+		if note == "" {
+			note = fmt.Sprintf("自动补号[%s·%s]", parent.Email, triggerTag)
+		}
+
+		var bykeyPushed bool
+		var bykeyJobID, bykeyAcctID, bykeyState string
+		if fm.bykey != nil && bykeyCfg.Enabled && parent.AutoOnboardBykey {
+			sres := fm.bykey.SubmitChildRT(em, cand.RefreshToken, "")
+			if !sres.OK {
+				// Record alert & stop without discarding the user's insight
+				msg := fmt.Sprintf("母号 %s 触发【%s】自动推号至 %s 失败（子号 %s）：%s", parent.Email, triggerReason, bykeyCfg.BaseURL, em, sres.Error)
+				fm.vault.AddFamilyAlert(FamilyAlert{
+					ParentID:    parent.ID,
+					ParentEmail: parent.Email,
+					AlertType:   "bykey_submit_failed",
+					Severity:    "err",
+					Title:       fmt.Sprintf("✗ 自动上号失败 · %s", parent.Email),
+					Message:     msg,
+				})
+				return PushStandbyChildResult{OK: false, ParentID: parent.ID, Email: em, QueueLeft: left, Error: msg}
+			}
+			bykeyPushed = true
+			bykeyJobID = sres.JobID
+			bykeyAcctID = sres.AccountID
+			bykeyState = sres.State
+			if sres.Email != "" {
+				em = sres.Email
+			}
+		}
+		if em == "" {
+			em = "child-" + randomHexID("", 4) + "@gmail.com"
+		}
+
+		_, _, _ = fm.vault.UpsertPlatformPoolAccount(PlatformPoolAccount{
+			ParentID:         parent.ID,
+			Disposable:       true,
+			Email:            em,
+			RefreshToken:     cand.RefreshToken,
+			Tier:             health.Tier,
+			Project:          health.Project,
+			Note:             note,
+			State:            "standby",
+			LivenessStatus:   health.LivenessStatus,
+			BykeyAccountID:   bykeyAcctID,
+			BykeyJobID:       bykeyJobID,
+			BykeyStatus:      bykeyState,
+			Quota5hPct:       health.Quota5hPct,
+			Quota5hReset:     health.Quota5hResetAt,
+			QuotaWeeklyPct:   health.QuotaWeeklyPct,
+			QuotaWeeklyReset: health.QuotaWeeklyResetAt,
+			ClaudePct:        health.ClaudePct,
+			GeminiProPct:     health.GeminiProPct,
+			GeminiFlashPct:   health.GeminiFlashPct,
+		})
+		fm.vault.RebalancePlatformSlots()
+		if fm.pm != nil {
+			if pcfg := fm.vault.GetPlatformConfig(); pcfg.AuthDirEnabled && pcfg.AuthDirPath != "" {
+				_, _ = fm.pm.SyncAuthDir()
+			}
+		}
+
+		bykeyDesc := "本地号池已上线"
+		if bykeyPushed {
+			bykeyDesc = fmt.Sprintf("已自动提交至 %s（任务 %s / 状态 %s）", bykeyCfg.BaseURL, bykeyJobID, bykeyState)
+		}
+		msg := fmt.Sprintf("🚀 母号 %s【%s】→ 自动上子号 %s（%s，队列剩余 %d 条）", parent.Email, triggerReason, em, bykeyDesc, left)
+		fm.vault.AppendPlatformEvent(PlatformSwapEvent{
+			EventType:   triggerTag,
+			NewEmail:    em,
+			Reason:      msg,
+			StandbyLeft: left,
+		})
+		fm.vault.AddFamilyAlert(FamilyAlert{
+			ParentID:    parent.ID,
+			ParentEmail: parent.Email,
+			AlertType:   triggerTag,
+			Severity:    "ok",
+			Title:       fmt.Sprintf("🚀 [%s] 已自动上子号 %s", triggerReason, em),
+			Message:     msg,
+		})
+		if fm.pm != nil {
+			fm.pm.fireWebhookAsync(triggerTag, 0, nil, nil, msg, left)
+		}
+		return PushStandbyChildResult{
+			OK:          true,
+			ParentID:    parent.ID,
+			Email:       em,
+			BykeyPushed: bykeyPushed,
+			BykeyJobID:  bykeyJobID,
+			BykeyAcctID: bykeyAcctID,
+			QueueLeft:   left,
+			Message:     msg,
+		}
+	}
+	return PushStandbyChildResult{OK: false, ParentID: parent.ID, Error: "连续跳过过多失效备用子号"}
+}
+
+// CheckResetsNow scans all active parents for:
+//  1) 5h / weekly resets (timestamp crossing + quota jump -> 29-model verification gate)
+//  2) Mid-cycle child anomaly (banned / disabled / kicked from family while 5H quota NOT yet eaten full -> auto-deploy next standby child!)
+//  3) Pre-refresh countdown (Next5hResetAt - now <= PreRefreshLeadMinutes -> auto-deploy next standby child seamlessly!)
 func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 	parents := fm.vault.ListFamilyParents()
 	cfg := fm.vault.GetPlatformConfig()
+	bykeyCfg := fm.vault.GetBykeyConfigSecret()
 	now := time.Now().UTC()
 	out := FamilyResetCheckResult{OK: true}
 
@@ -639,6 +843,137 @@ func (fm *FamilyManager) CheckResetsNow() FamilyResetCheckResult {
 				vr := fm.VerifyAllModelsForParent(p.ID, "")
 				if vr.OK {
 					out.AutoVerified++
+				}
+			}
+		}
+
+		// Refresh parent snapshot after step 1/2 updates
+		latestParent, okP := fm.vault.GetFamilyParent(p.ID)
+		if !okP || latestParent == nil {
+			continue
+		}
+
+		// 3) TRIGGER A: Mid-cycle anomaly replacement (active child banned/disabled OR kicked from family
+		//    WHILE 5H quota has NOT been eaten full yet -> auto-push next standby child!)
+		if bykeyCfg.AutoReplaceOnAnomaly && len(latestParent.StandbyChildQueue) > 0 && (fm.healthCheckHook != nil || fm.bykey != nil) {
+			expectedTier := latestParent.TierLabel
+			if expectedTier == "" {
+				expectedTier = "ultra"
+			}
+			poolList := fm.vault.ListPlatformPool(true)
+			for _, ch := range poolList {
+				if ch.ParentID != latestParent.ID || ch.State != "active" || ch.RefreshToken == "" {
+					continue
+				}
+				// Check both local 4-D liveness (TOS ban / kicked from family / revoked) and optional remote Bykey status
+				h := fm.checkChildHealth(ch.RefreshToken, expectedTier)
+				anomalyState := ""
+				anomalyReason := ""
+				if !h.NetworkErr {
+					switch h.LivenessStatus {
+					case "banned":
+						anomalyState = "disabled"
+						anomalyReason = "子账号被封禁/禁用（" + h.LivenessDetail + "）"
+					case "kicked_from_family":
+						anomalyState = "kicked"
+						anomalyReason = "子账号已被踢出家庭组（" + h.LivenessDetail + "）"
+					case "revoked":
+						anomalyState = "revoked"
+						anomalyReason = "子账号 RT 已吊销（" + h.LivenessDetail + "）"
+					}
+					// Also update live child metrics when healthy
+					if anomalyState == "" {
+						_, _, _ = fm.vault.UpdatePlatformPoolAccount(ch.ID, func(a *PlatformPoolAccount) {
+							a.LivenessStatus = h.LivenessStatus
+							if h.Quota5hPct != nil {
+								a.Quota5hPct = h.Quota5hPct
+							}
+							if h.Quota5hResetAt != "" {
+								a.Quota5hReset = h.Quota5hResetAt
+							}
+							if h.QuotaWeeklyPct != nil {
+								a.QuotaWeeklyPct = h.QuotaWeeklyPct
+							}
+							if h.ClaudePct != nil {
+								a.ClaudePct = h.ClaudePct
+							}
+							if h.GeminiProPct != nil {
+								a.GeminiProPct = h.GeminiProPct
+							}
+							if h.GeminiFlashPct != nil {
+								a.GeminiFlashPct = h.GeminiFlashPct
+							}
+							a.LastCheckAt = now.Format(time.RFC3339)
+						})
+					}
+				}
+				if anomalyState == "" && ch.BykeyAccountID != "" && fm.bykey != nil && bykeyCfg.Enabled {
+					rs := fm.bykey.GetAccountStatus(ch.BykeyAccountID, ch.Email)
+					if rs.OK && rs.IsDead {
+						anomalyState = "disabled"
+						anomalyReason = fmt.Sprintf("台子反馈该子号已失效/封禁 (%s / %s)", rs.RuntimeStatus, rs.DeliveryState)
+					}
+				}
+				if anomalyState == "" {
+					continue
+				}
+
+				// Determine whether 5H quota has NOT been eaten full yet!
+				rem5h := 100.0
+				if latestParent.ParentQuota5hPct != nil {
+					rem5h = *latestParent.ParentQuota5hPct
+				} else if ch.Quota5hPct != nil {
+					rem5h = *ch.Quota5hPct
+				}
+				// Retire the broken child immediately
+				_, _, _ = fm.vault.UpdatePlatformPoolAccount(ch.ID, func(a *PlatformPoolAccount) {
+					a.State = anomalyState
+					a.LivenessStatus = h.LivenessStatus
+					a.SlotIndex = 0
+					a.LastError = anomalyReason
+					a.RetiredAt = now.Format(time.RFC3339)
+				})
+				if rem5h > bykeyCfg.MinRemaining5hToSwap {
+					reason := fmt.Sprintf("子号 %s %s 且本轮 5H 额度尚未吃满（剩 %.1f%% > %.1f%%）", ch.Email, anomalyReason, rem5h, bykeyCfg.MinRemaining5hToSwap)
+					pr := fm.PushNextStandbyChild(latestParent.ID, reason, "anomaly_auto_replace")
+					if pr.OK {
+						out.AnomalyReplaced++
+						out.AutoOnboardDetails = append(out.AutoOnboardDetails, pr.Message)
+					}
+				} else {
+					fm.vault.AddFamilyAlert(FamilyAlert{
+						ParentID:    latestParent.ID,
+						ParentEmail: latestParent.Email,
+						AlertType:   "child_disposed",
+						Severity:    "info",
+						Title:       fmt.Sprintf("子号 %s 异常下线（本轮 5H 额度已吃满 %.1f%%，等待下轮刷新）", ch.Email, 100-rem5h),
+						Message:     anomalyReason,
+					})
+				}
+			}
+		}
+
+		// 4) TRIGGER B: Pre-refresh countdown auto-onboard!
+		//    When parent's 5H reset remaining minutes <= PreRefreshLeadMinutes (e.g., <= 10 min),
+		//    automatically onboard the next healthy standby child RT (strictly ONCE per reset cycle)!
+		latestParent, okP = fm.vault.GetFamilyParent(p.ID)
+		if !okP || latestParent == nil {
+			continue
+		}
+		effLead := latestParent.PreRefreshLeadMinutes
+		if effLead < 0 {
+			effLead = bykeyCfg.DefaultPreRefreshMin
+		}
+		if effLead > 0 && latestParent.Next5hResetAt != "" && len(latestParent.StandbyChildQueue) > 0 && latestParent.LastPreRefreshCycleKey != latestParent.Next5hResetAt {
+			if remMin := computeResetRemainingMinutes(latestParent.Next5hResetAt, now); remMin != nil && *remMin >= 0 && *remMin <= effLead {
+				reason := fmt.Sprintf("距离 5H 刷新仅剩 %d 分钟（≤ 设定提前 %d 分钟）", *remMin, effLead)
+				pr := fm.PushNextStandbyChild(latestParent.ID, reason, "pre_refresh_auto_onboard")
+				if pr.OK {
+					_, _, _ = fm.vault.UpdateFamilyParent(latestParent.ID, func(cur *FamilyParentAccount) {
+						cur.LastPreRefreshCycleKey = latestParent.Next5hResetAt
+					})
+					out.PreRefreshOnboard++
+					out.AutoOnboardDetails = append(out.AutoOnboardDetails, pr.Message)
 				}
 			}
 		}

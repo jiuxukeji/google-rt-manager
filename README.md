@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.0.1）
+# google转发管理（开源免费无限版 · v1.1.0）
 
-[![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-0ea5e9.svg)](#)
+[![Version: v1.1.0](https://img.shields.io/badge/Version-v1.1.0-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
@@ -46,10 +46,17 @@
 - **5h 冷却自动回池 vs 封禁永久淘汰**：区分 5h 额度耗尽（到期自动恢复回热备复用）与周额度耗尽 / 禁用 / 封号（永久淘汰并触发补号）；
 - **CLIProxyAPI 目录热替换 & 供号 API / Webhook**：自动维护目标目录 `kp_slot_*.json`（挂旧删旧、补新写新），同时提供 `/api/platform/*` 供号接口与 HMAC-SHA256 签名换号/低库存 Webhook 推送。
 
-### 6. 母子家庭组额度管理（1 母号 + 5 一次性子号 + 29 模型门禁）
-- **精确额度守恒统计**：每母账号默认 5 个一次性子号槽位（100% × 5 = 500%），实时统计母号已消耗、在役剩余与还可新增跑付额度，有余量主动提醒继续加子号；
-- **一次性子号严格隔离**：子号跑完或封号后永久退役释放坑位，绝不误入 5h 冷却回池；
-- **重置 / 周刷新全 29 模型门禁**：自动检测 5h / 周额度刷新并弹窗提醒验证全量 29 个模型，仅当 **29/29 全部可用** 才解锁并提示放量新增子号跑付。
+### 6. 母子家庭组额度管理 + 四维真存活体检 + `agy.bykey.ai` 自动补号（v1.1.0 重磅升级）
+- **四维真存活与精细额度体检（对标 Antigravity-Manager）**：
+  - 修正配额端点严格走 `Daily → Sandbox`（杜绝回退 Prod 导致的 Gemini 额度反转）；
+  - 双接口联动同时获取 **5H 额度、周额度、Claude / Gemini Pro / Flash 模型分组进度条** 与 **实时 5H 刷新倒计时（精确到分钟）**；
+  - 内置数据面最小推理封禁探针（`v1internal:generateContent` + `Connection: close`），精准识别 **`真存活`**、**`TOS 封禁/禁用`**、**`需人工验证锁（附验证链接不误杀）`**、**`被踢出家庭组（paidTier 降为 FREE）`** 与 **`RT 吊销`**。
+- **批量账号 JSON 一键提交 / 导出（兼容 `agy.bykey.ai` Open API，无需密码与 2FA）**：
+  - 只需粘贴纯 `1//...` RT，程序自动反查 Google 邮箱并封装标准 `[{"email":"...","refresh_token":"1//...","proxy_url":"选填"}]` 批量 JSON，支持一键调用 `POST /open/v1/intake/batches` 上号或一键复制粘贴提交。
+- **双触发自动补号调度引擎**：
+  - **异常中断补号**：母号家庭组子号若在中途被**禁用/封号**或**踢出家庭组**，且本轮 **5H 额度尚未吃满**（剩余 `> 设定阈值`），自动跳过失效号并从母号备用 RT 队列抽取下一个健康子号顶上；
+  - **5H 刷新前提前 N 分钟自动上子号**：支持全局 + 单母号独立设置提前分钟数（如剩余 `10 分钟` 刷新 5H 额度时自动上子账号，每周期严格仅触发一次无缝衔接）。
+- **精确额度守恒与重置 29 模型门禁**：1 母号 + 5 一次性子号精确守恒统计，重置 / 周刷新自动提醒验证全量 29 个模型通过后再放量。
 
 ### 7. 企业级本地隐私安全架构
 - **100% 本地零遥测**：无任何外部统计、无云端账号库、无私人密钥内置；

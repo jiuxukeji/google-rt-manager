@@ -44,7 +44,7 @@ func TestInternalAcceptanceFullLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	pm := newPlatformManager(v, "")
-	fm := newFamilyManager(v, pm, "")
+	fm := newFamilyManager(v, pm, nil, "")
 
 	pm.inspectHook = func(rt, hintEmail string, _ float64) rtInspectResult {
 		if strings.Contains(rt, "WEEKLY_DEAD") {
@@ -214,7 +214,7 @@ func TestInternalAcceptanceFullLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("[Persist] reopen DPAPI vault failed: %v", err)
 	}
-	fm2 := newFamilyManager(vReopened, newPlatformManager(vReopened, ""), "")
+	fm2 := newFamilyManager(vReopened, newPlatformManager(vReopened, ""), nil, "")
 	ov2 := fm2.GetOverview()
 	if ov2.TotalParents != 1 || ov2.Parents[0].VerifyStatus != "all_ok" || ov2.Parents[0].TotalRetiredChildren != 5 || ov2.Parents[0].CycleRetiredChildren != 0 || ov2.Parents[0].FreeChildSlots != 5 {
 		t.Fatalf("[Persist] reopened state mismatch: %+v", ov2.Parents)

@@ -17,7 +17,7 @@ func TestFamilyParentFiveDisposableChildrenQuotaAndAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	pm := newPlatformManager(v, "")
-	fm := newFamilyManager(v, pm, "")
+	fm := newFamilyManager(v, pm, nil, "")
 
 	pm.inspectHook = func(rt, hintEmail string, _ float64) rtInspectResult {
 		switch {
@@ -125,7 +125,7 @@ func TestFamilyResetDetectionAnd29ModelVerificationGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	pm := newPlatformManager(v, "")
-	fm := newFamilyManager(v, pm, "")
+	fm := newFamilyManager(v, pm, nil, "")
 
 	// Parent with weekly reset timestamp 1 minute in the past (no AutoVerifyOnReset yet -> waits for manual verify)
 	pv, err := fm.SaveParent(FamilyParentAccount{
@@ -207,7 +207,7 @@ func TestFamilyQuotaJumpAutoVerifyOnReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	pm := newPlatformManager(v, "")
-	fm := newFamilyManager(v, pm, "")
+	fm := newFamilyManager(v, pm, nil, "")
 
 	weekPct := 5.0
 	pm.inspectHook = func(rt, hintEmail string, _ float64) rtInspectResult {
@@ -240,5 +240,131 @@ func TestFamilyQuotaJumpAutoVerifyOnReset(t *testing.T) {
 	pAfter := fm.GetOverview().Parents[0]
 	if pAfter.ID != pv.ID || pAfter.VerifyStatus != "all_ok" || !pAfter.CanAddMoreChildren {
 		t.Fatalf("expected auto-verified all_ok parent after weekly jump, got %+v", pAfter)
+	}
+}
+
+func TestFamilyMidCycleAnomalyAndPreRefreshAutoOnboard(t *testing.T) {
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "auto_onboard.dpapi"))
+	if err != nil {
+		t.Fatalf("openLocalVault: %v", err)
+	}
+	en := true
+	autoRep := true
+	lead := 15
+	minRem := 5.0
+	_, err = v.SaveBykeyConfig(BykeyConfigPatch{
+		Enabled:              &en,
+		AutoReplaceOnAnomaly: &autoRep,
+		DefaultPreRefreshMin: &lead,
+		MinRemaining5hToSwap: &minRem,
+	})
+	if err != nil {
+		t.Fatalf("SaveBykeyConfig: %v", err)
+	}
+
+	pm := newPlatformManager(v, "")
+	bc := newBykeyClient(v, "")
+	var pushed []string
+	bc.submitHook = func(email, rt, proxyURL string) BykeySubmitResult {
+		pushed = append(pushed, email+"|"+rt)
+		return BykeySubmitResult{OK: true, JobID: "job_" + email, AccountID: "acct_" + email, Email: email, State: "completed"}
+	}
+	fm := newFamilyManager(v, pm, bc, "")
+
+	// Scenario 1: Active child kicked out of family while 5H quota is still 72% (> 5%)!
+	// Standby queue has [deadBannedChild, healthyChild2, healthyChild3].
+	// Expect: deadBannedChild is skipped, healthyChild2 is auto-pushed to agy.bykey.ai!
+	p5h := 72.0
+	pv, err := fm.SaveParent(FamilyParentAccount{
+		Email:                 "mother.auto@gmail.com",
+		TierLabel:             "g1-ultra-tier",
+		MaxChildren:           5,
+		AutoOnboardBykey:      true,
+		PreRefreshLeadMinutes: 15,
+		Next5hResetAt:         time.Now().UTC().Add(45 * time.Minute).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("SaveParent: %v", err)
+	}
+	_, _, _ = v.UpdateFamilyParent(pv.ID, func(p *FamilyParentAccount) {
+		p.ParentQuota5hPct = &p5h
+	})
+
+	c1Pct := 72.0
+	_, _, _ = v.UpsertPlatformPoolAccount(PlatformPoolAccount{
+		ParentID:     pv.ID,
+		Disposable:   true,
+		Email:        "child1.kicked@gmail.com",
+		RefreshToken: "1//child1_kicked",
+		State:        "active",
+		Quota5hPct:   &c1Pct,
+	})
+	added, qCnt, err := v.EnqueueFamilyStandbyChildren(pv.ID, []FamilyStandbyChild{
+		{Email: "bad.banned@gmail.com", RefreshToken: "1//bad_banned"},
+		{Email: "child2.next@gmail.com", RefreshToken: "1//child2_next"},
+		{Email: "child3.prerefresh@gmail.com", RefreshToken: "1//child3_prerefresh"},
+	})
+	if err != nil || added != 3 || qCnt != 3 {
+		t.Fatalf("EnqueueFamilyStandbyChildren mismatch: added=%d qCnt=%d err=%v", added, qCnt, err)
+	}
+
+	fm.healthCheckHook = func(rt, expectedPaidTier string) AccountHealthSnapshot {
+		switch rt {
+		case "1//child1_kicked":
+			return AccountHealthSnapshot{OK: true, Email: "child1.kicked@gmail.com", LivenessStatus: "kicked_from_family", LivenessLabel: "已踢出家庭组", LivenessDetail: "paidTier 降级为 free-tier"}
+		case "1//bad_banned":
+			return AccountHealthSnapshot{OK: true, Email: "bad.banned@gmail.com", LivenessStatus: "banned", LivenessLabel: "已封禁/禁用", LivenessDetail: "TOS_VIOLATION"}
+		case "1//child2_next":
+			q := 100.0
+			return AccountHealthSnapshot{OK: true, Email: "child2.next@gmail.com", Tier: "g1-ultra-tier", IsPaidFamilyActive: true, LivenessStatus: "alive", LivenessLabel: "真存活", Quota5hPct: &q}
+		default:
+			q := 100.0
+			return AccountHealthSnapshot{OK: true, Email: "child3.prerefresh@gmail.com", Tier: "g1-ultra-tier", IsPaidFamilyActive: true, LivenessStatus: "alive", LivenessLabel: "真存活", Quota5hPct: &q}
+		}
+	}
+
+	chk1 := fm.CheckResetsNow()
+	if chk1.AnomalyReplaced != 1 || chk1.PreRefreshOnboard != 0 {
+		t.Fatalf("expected 1 anomaly replacement & 0 pre-refresh, got %+v", chk1)
+	}
+	if len(pushed) != 1 || pushed[0] != "child2.next@gmail.com|1//child2_next" {
+		t.Fatalf("expected child2.next pushed (skipping bad_banned), got %v", pushed)
+	}
+
+	// Scenario 2: Move Next5hResetAt to 10 minutes from now (<= 15m lead threshold) -> pre-refresh MUST fire ONCE!
+	soonReset := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339)
+	_, _, _ = v.UpdateFamilyParent(pv.ID, func(p *FamilyParentAccount) {
+		p.Next5hResetAt = soonReset
+	})
+	chk2 := fm.CheckResetsNow()
+	if chk2.PreRefreshOnboard != 1 {
+		t.Fatalf("expected 1 pre-refresh onboard when 10m <= 15m, got %+v", chk2)
+	}
+	if len(pushed) != 2 || pushed[1] != "child3.prerefresh@gmail.com|1//child3_prerefresh" {
+		t.Fatalf("expected child3.prerefresh pushed on pre-refresh, got %v", pushed)
+	}
+
+	// Idempotency: re-running CheckResetsNow in the SAME 5h cycle MUST NOT double-fire pre-refresh!
+	chk3 := fm.CheckResetsNow()
+	if chk3.PreRefreshOnboard != 0 || len(pushed) != 2 {
+		t.Fatalf("pre-refresh double-fired in same cycle! chk3=%+v pushed=%v", chk3, pushed)
+	}
+
+	// Scenario 3: Verify Batch JSON Submission format (no password, no 2FA!) & Ban Probe classifier
+	bRes := bc.SubmitBatchChildRTs([]BykeyBatchItemInput{
+		{Email: "a@gmail.com", RefreshToken: "1//rt_a", ProxyURL: "socks5://1.2.3.4:1080"},
+		{Email: "b@gmail.com", RefreshToken: "1//rt_b"},
+	}, "")
+	if !bRes.OK || bRes.Submitted != 2 || !strings.Contains(bRes.ExportJSON, `"refresh_token": "1//rt_a"`) || !strings.Contains(bRes.ExportJSON, `"proxy_url": "socks5://1.2.3.4:1080"`) {
+		t.Fatalf("SubmitBatchChildRTs mismatch: %+v", bRes)
+	}
+	if o, _, _ := classifyBanProbeResponse(200, `{"candidates":[{"content":{}}]}`); o != "not_banned" {
+		t.Fatalf("expected not_banned for 200 candidates, got %q", o)
+	}
+	if o, _, u := classifyBanProbeResponse(403, `{"error":{"message":"VALIDATION_REQUIRED","details":[{"metadata":{"validation_url":"https://accounts.google.com/v"}}]}}`); o != "validation_required" || u != "https://accounts.google.com/v" {
+		t.Fatalf("expected validation_required (NOT banned), got %q url=%q", o, u)
+	}
+	if o, _, _ := classifyBanProbeResponse(403, `{"error":{"message":"PERMISSION_DENIED: TOS_VIOLATION"}}`); o != "banned" {
+		t.Fatalf("expected banned for 403 TOS_VIOLATION, got %q", o)
 	}
 }

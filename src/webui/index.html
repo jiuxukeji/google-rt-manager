@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.0.1 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.0 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 智能托管直开 Cloud Shell</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.0.1 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.1.0 · ∞ 无限制</span>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
       </header>
@@ -421,14 +421,71 @@
             </div>
           </div>
 
+          <!-- External Platform Auto-Onboarding & Batch JSON Submission (agy.bykey.ai Open API) -->
+          <div class="card" style="margin-bottom:12px">
+            <div class="card-hd">
+              <h2>🔌 外接台子自动补号 & 批量账号 JSON 提交（兼容 agy.bykey.ai Open API）
+                <span class="subtag">纯 RT 自动反查邮箱封装批量 JSON（无需密码与 2FA）· 禁用/被踢未吃满 5H 自动顶上 · 5H 刷新前 N 分钟自动上子号</span>
+              </h2>
+              <div class="actions">
+                <button class="gold sm" onclick="openBykeyBatchModal()">📦 批量账号 JSON 提交 / 导出</button>
+                <button class="soft sm" id="btnBkFetchOpts" onclick="fetchBykeyOptions()">🔄 连接 & 拉取投递批次</button>
+                <button class="primary sm" id="btnBkSave" onclick="saveBykeyConfig()">💾 保存台子配置</button>
+              </div>
+            </div>
+            <div class="fgrid3" style="margin-bottom:8px">
+              <div class="field" style="margin-bottom:0">
+                <label for="bkBaseUrl">台子地址（Base URL）</label>
+                <input id="bkBaseUrl" class="mono" autocomplete="off" value="https://agy.bykey.ai" placeholder="https://agy.bykey.ai">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="bkUser">台子账号（用户名/邮箱）</label>
+                <input id="bkUser" autocomplete="off" placeholder="例如：your@email.com">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="bkPass">台子密码（DPAPI 加密保存，留空不修改）</label>
+                <input id="bkPass" type="password" autocomplete="new-password" placeholder="粘贴台子登录密码">
+              </div>
+            </div>
+            <div class="fgrid3" style="margin-bottom:8px">
+              <div class="field" style="margin-bottom:0">
+                <label for="bkBatchSelect">投递批次（拉取后选择，留空自动选首个可用）</label>
+                <select id="bkBatchSelect"><option value="">自动选择首个可用批次（点上方「拉取投递批次」）</option></select>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="bkPreMin">母号剩余 N 分钟刷新 5H 时自动上子号（全局默认）</label>
+                <input id="bkPreMin" type="number" min="0" max="290" value="10" placeholder="例如 10（0=关闭）">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="bkMin5h">判定「未吃满 5H」剩余阈值（%）/ 默认代理（选填）</label>
+                <div class="actions">
+                  <input id="bkMin5h" type="number" min="1" max="95" value="5" style="width:76px" title="剩余 5H 额度高于该百分比视为未吃满，子号禁用/被踢将自动补下一个子号">
+                  <input id="bkProxy" class="mono" autocomplete="off" placeholder="默认代理（留空随机分配）" style="flex:1">
+                </div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#34d399;font-weight:600;cursor:pointer">
+                <input type="checkbox" id="bkEnabled" style="width:auto;margin:0"> 启用自动推号至 agy.bykey.ai（/open/v1/intake/jobs）
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#fcd34d;cursor:pointer">
+                <input type="checkbox" id="bkAutoReplace" checked style="width:auto;margin:0"> 子号被禁用 / 踢出家庭组且未吃满 5H 额度 → 自动补下一个备用子号
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#93c5fd;cursor:pointer">
+                <input type="checkbox" id="bkAutoClaim" checked style="width:auto;margin:0"> 缺口不足时自动申领共享配额
+              </label>
+              <span class="hint mono" id="bkStatusHint">未配置</span>
+            </div>
+          </div>
+
           <!-- Add / Manage Parent Account Card -->
           <div class="card" style="margin-bottom:12px">
             <div class="card-hd">
               <h2>👨‍👩‍👧‍👦 添加家庭组母账号（每母号默认 5 个一次性子账号）
-                <span class="subtag">绑定母号 RT 可自动监测 5h/周额度重置时间并一键验证全部 29 模型</span>
+                <span class="subtag">绑定母号 RT 自动追踪 5H 重置倒计时、未吃满补号、提前 N 分钟上子号与 29 模型验活</span>
               </h2>
               <div class="actions">
-                <button class="primary sm" id="btnFamCheckResets" onclick="checkFamilyResets()">🔄 检测全部母号重置/周刷新</button>
+                <button class="primary sm" id="btnFamCheckResets" onclick="checkFamilyResets()">🔄 巡检存活 / 重置 / 自动补号</button>
                 <button class="sm" onclick="loadFamilyOverview()">刷新</button>
               </div>
             </div>
@@ -446,10 +503,14 @@
                 <input id="famMaxChildren" type="number" min="1" max="10" value="5">
               </div>
             </div>
-            <div class="fgrid" style="margin-bottom:8px">
+            <div class="fgrid3" style="margin-bottom:8px">
               <div class="field" style="margin-bottom:0">
-                <label for="famParentRT">母账号自身 RT（可选，用于追踪母号 5h/周重置与全量 29 模型验证）</label>
-                <input id="famParentRT" class="mono" autocomplete="off" spellcheck="false" placeholder="1//0e...（留空也可建档，验证时可用任意家庭组 RT）">
+                <label for="famParentRT">母账号自身 RT（推荐，用于监测 5H 重置倒计时与 29 模型）</label>
+                <input id="famParentRT" class="mono" autocomplete="off" spellcheck="false" placeholder="1//0e...（留空也可建档）">
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="famPreMin">剩多少分钟刷新 5H 时自动上子号（-1=跟随全局，0=关闭）</label>
+                <input id="famPreMin" type="number" min="-1" max="290" value="-1">
               </div>
               <div class="field" style="margin-bottom:0">
                 <label for="famNote">备注（可选）</label>
@@ -457,9 +518,14 @@
               </div>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#fcd34d;cursor:pointer">
-                <input type="checkbox" id="famAutoVerify" checked style="width:auto;margin:0"> 检测到 5h 重置 / 周额度刷新后，自动触发全部 29 模型验证（全通过立刻提示加子号跑付）
-              </label>
+              <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#34d399;cursor:pointer">
+                  <input type="checkbox" id="famAutoBykey" checked style="width:auto;margin:0"> 启用该母号自动推子号至 agy.bykey.ai
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#fcd34d;cursor:pointer">
+                  <input type="checkbox" id="famAutoVerify" checked style="width:auto;margin:0"> 5H/周额度刷新后自动验全 29 模型
+                </label>
+              </div>
               <button class="gold sm" id="btnFamAddParent" onclick="saveFamilyParent()">+ 添加 / 更新母账号</button>
             </div>
           </div>
@@ -508,7 +574,9 @@
               <select id="fDate" onchange="renderAccounts()"><option value="">日期全部</option></select>
             </div>
             <div class="actions">
-              <button class="soft sm" id="bRefAll" onclick="refreshAllAccounts()">并发批量验活</button>
+              <button class="primary sm" id="bHealthAll" onclick="healthCheckAllAccounts()">🩺 批量检测存活/5H额度/倒计时</button>
+              <button class="soft sm" id="bRefAll" onclick="refreshAllAccounts()">快速验活</button>
+              <button class="gold sm" onclick="exportLocalAsBykeyJSON()">导出 agy.bykey.ai 批量 JSON</button>
               <button class="danger sm" onclick="cleanupRevoked()">清理失效</button>
               <button class="sm" onclick="exportCsv()">导出 CSV</button>
             </div>
@@ -659,7 +727,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.0.1 MIT Open Source</span>
+      <span class="sb-item mono">v1.1.0 MIT Open Source</span>
     </div>
   </footer>
 </div>
@@ -706,6 +774,57 @@
     <div class="actions" style="justify-content:flex-end">
       <button class="sm" onclick="closeModal('#famVerifyModal')">关闭</button>
       <button class="primary" id="btnFamVerifyRun" onclick="runFamily29ModelVerify()">🔍 开始全量验证 29 个模型</button>
+    </div>
+  </div>
+</div>
+
+<!-- Parent Standby Child RT Queue Modal -->
+<div class="overlay" id="famStandbyModal">
+  <div class="modal result-modal">
+    <div class="card-hd">
+      <h2 id="famStandbyTitle">管理母号备用子号 RT 队列</h2>
+      <button class="sm" onclick="closeModal('#famStandbyModal')">关闭</button>
+    </div>
+    <input type="hidden" id="famStandbyParentId">
+    <div class="hint" id="famStandbyHint" style="margin-bottom:8px"></div>
+    <div id="famStandbyPreview" style="margin-bottom:8px"></div>
+    <div class="field">
+      <label for="famStandbyInput">追加备用子号 RT（只需提供 RT 即可，无需密码与 2FA！支持纯 1//...、邮箱----1//... 或 JSON，每行一条）</label>
+      <textarea id="famStandbyInput" class="cred-textarea mono" rows="4" spellcheck="false" placeholder="1//0gXXXX...&#10;child2@gmail.com----1//0gYYYY..."></textarea>
+    </div>
+    <div class="actions" style="justify-content:space-between">
+      <button class="sm danger" onclick="clearParentStandbyQueue()">清空此母号待命队列</button>
+      <div class="actions">
+        <button class="sm" onclick="closeModal('#famStandbyModal')">取消</button>
+        <button class="gold" id="btnFamStandbyAdd" onclick="enqueueParentStandby()">📥 加入备用队列（DPAPI 加密）</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- agy.bykey.ai Batch Account JSON Submit / Export Modal -->
+<div class="overlay" id="bykeyBatchModal">
+  <div class="modal result-modal">
+    <div class="card-hd">
+      <h2>📦 agy.bykey.ai 批量账号 JSON 提交 / 一键生成（无需密码与 2FA）</h2>
+      <button class="sm" onclick="closeModal('#bykeyBatchModal')">关闭</button>
+    </div>
+    <div class="hint" style="margin-bottom:8px;color:#7dd3fc">
+      说明：<code>agy.bykey.ai</code> 批量账号 JSON 仅需 <code>{"email":"...","refresh_token":"1//...","proxy_url":"选填"}</code>，<b>不需要密码和 2FA</b>。您只需粘贴纯 <code>1//...</code> RT（或 <code>邮箱----RT</code>），本工具自动反查邮箱封装标准批量 JSON！
+    </div>
+    <div class="field">
+      <label for="bkBatchInput">粘贴待提交的账号 RT（每行一条，支持纯 1//...、邮箱----1//... 或 JSON 数组，最多 500 条）</label>
+      <textarea id="bkBatchInput" class="cred-textarea mono" rows="5" spellcheck="false" placeholder="1//0gXXXX...&#10;child@gmail.com----1//0gYYYY..."></textarea>
+    </div>
+    <div class="field">
+      <label for="bkBatchProxy">默认代理地址（选填，留空由站点随机分配）</label>
+      <input id="bkBatchProxy" class="mono" autocomplete="off" placeholder="http(s):// 或 socks5(h)://，含端口（留空随机）">
+    </div>
+    <div id="bkBatchOut" style="margin-bottom:10px"></div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="sm" onclick="closeModal('#bykeyBatchModal')">关闭</button>
+      <button class="soft sm" id="btnBkGenJson" onclick="runBykeyBatch(true)">📋 仅生成并复制标准批量 JSON</button>
+      <button class="gold" id="btnBkSubmitBatch" onclick="runBykeyBatch(false)">🚀 直接调用 Open API 批量提交上号</button>
     </div>
   </div>
 </div>
