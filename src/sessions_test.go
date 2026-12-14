@@ -1165,6 +1165,19 @@ func TestGoogleValidationURLAllowlistAndValidationHealthStatus(t *testing.T) {
 	if err != nil || removed != 0 {
 		t.Fatalf("CleanupRevokedAccounts MUST NOT remove validation_required valid RT, got removed=%d err=%v", removed, err)
 	}
+
+	if isValidationUnlockURL("https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini") {
+		t.Fatalf("MUST NOT treat accounts.google.com continue= query param as unlocked!")
+	}
+	if !isValidationUnlockURL("https://developers.google.com/gemini-code-assist/auth/auth_success_gemini") {
+		t.Fatalf("expected developers.google.com auth_success_gemini to be detected as unlocked")
+	}
+	if !isValidationUnlockURL("developers.google.com/gemini-code-assist/auth/auth_success_gemini?authuser=0") {
+		t.Fatalf("expected schemeless Chrome address bar auth_success_gemini to be detected as unlocked")
+	}
+	if st, _ := classifyGooglePage(&pageSnapshot{URL: "developers.google.com/gemini-code-assist/auth/auth_success_gemini", HasDocument: true}, true); st != "validation_unlocked" {
+		t.Fatalf("expected classifyGooglePage to return validation_unlocked, got %q", st)
+	}
 }
 
 func itoaPort(p int) string {

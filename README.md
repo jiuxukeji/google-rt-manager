@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.1.6）
+# google转发管理（开源免费无限版 · v1.2.0）
 
-[![Version: v1.1.6](https://img.shields.io/badge/Version-v1.1.6-0ea5e9.svg)](#)
+[![Version: v1.2.0](https://img.shields.io/badge/Version-v1.2.0-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
@@ -39,7 +39,7 @@
 ### 4. 极速两步登录提取 RT + Win32 UIA 智能托管（v1.1.4 流程优化）
 - **零 CDP 指纹特征**：不使用 Selenium / Playwright / CDP 远程调试端口，底层通过原生 Windows UI Automation (UIA) + `SendInput` 驱动真实 Chrome/Edge，降低风控触发概率；
 - **跳过 Cloud Shell 直达 RT 提取 + 母/子账号角色锁定防误删（v1.1.4 ~ v1.1.5 升级）**：登录谷歌账号成功后**不再跳转 `console.cloud.google.com/welcome/new?cloudshell=true`**，直接显示 **「✓ 登录完成」** 并支持即时设置该账号为 **「👑 母账号（自动锁定防误删）」** 或 **「🧩 子账号」**；母账号自动锁定保护，批量清理失效自动跳过母账号，移除或解锁母账号均强制执行 **勾选确认 + 手动输入完整邮箱** 的前后端双重二次确认；
-- **严格尊重人工验证**：遇到 reCAPTCHA / 手机验证 / 异常挑战时，自动高亮提示并暂停输入交由人工完成，完成后自动恢复推进直至提取 RT/AT 并按策略（跳过 / 极速 3 秒探活 / 全量 29 模型）验活入库。
+- **智能资格检测 & `VALIDATION_REQUIRED` 一键隔离解锁闭环（v1.2.0 新增）**：提取 RT 后执行单次轻量 `loadCodeAssist` 检测（不狂刷 `generateChat` 500 噪声）；若命中 Google `VALIDATION_REQUIRED` 需人工验证锁，**自动在原已登录隔离浏览器打开最新未过期验证页**，被动监听 `auth_success_gemini` 验证成功页并在完成后**自动执行 `onboardUser` 激活与四维体检**；本地账号库同样提供 **「🔓 隔离解锁」** 按钮与 **「🔓 需验证锁」** 筛选。
 
 ### 5. 台子专用三合一「直接给 RT 秒上号 + 挂 1 补 1 自动切号」
 - **直接给 RT 就能上号**：支持批量粘贴纯 `1//...`、`邮箱----1//...` 或 CLIProxyAPI JSON，5 线程并发验活查额度后自动补满在役槽位；
@@ -72,7 +72,7 @@
 
 ## 📊 两种免费形态对比
 
-| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.6`） |
+| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.2.0`） |
 | :--- | :---: | :---: |
 | 零登录 / 零卡密 / 无限次提取 RT | ✅ 支持（浏览器纯 JS PKCE S256） | ✅ 支持（自动监听本地回调免粘贴） |
 | **∞ 无限制自动并发隔离 Chrome 窗口** | 手动多开浏览器 | ✅ **默认 ∞ 无限制自动并发 + Win32 Job 清理** |
@@ -93,7 +93,7 @@
 4. 支持实时 2FA 计算、母子家庭组额度追踪，以及一键导出 **CLIProxyAPI JSON / CSV**。
 
 ### 方式 B：下载无限制开源 `google转发管理.exe`（Windows 10/11 x64）
-1. 前往本仓库 **[Releases (v1.1.6)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
+1. 前往本仓库 **[Releases (v1.2.0)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
 2. **双击直接运行**（无需任何运行库或补丁），自动弹出独立桌面控制台（`http://127.0.0.1:5399/`）；
 3. 首次在界面 **「⚙ Google OAuth 客户端配置」** 填入 `Client ID` 与 `Client Secret`（DPAPI 加密保存于本机），或启动时通过 `--client-id` / `--client-secret` 或环境变量 `AG_OAUTH_CLIENT_ID` / `AG_OAUTH_CLIENT_SECRET` 传入；
 4. 支持以下常用代理直连格式（授权台单条直填 / 批量队列尾列 / 自定义代理池通用）：

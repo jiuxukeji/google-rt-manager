@@ -853,6 +853,25 @@ func detectManualChallenge(snap *pageSnapshot, hasTOTP bool) (bool, string) {
 	return false, ""
 }
 
+func isValidationUnlockURL(rawURL string) bool {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	parseIn := s
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		parseIn = "https://" + parseIn
+	}
+	u, err := url.Parse(parseIn)
+	if err != nil || u == nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	p := strings.ToLower(u.Path)
+	return host == "developers.google.com" && strings.Contains(p, "/gemini-code-assist/auth/auth_success")
+}
+
 // classifyGooglePage determines the exact deterministic workflow state from Chrome's live UIA snapshot.
 func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason string) {
 	if snap == nil || strings.TrimSpace(snap.URL) == "" {
@@ -881,6 +900,11 @@ func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason 
 	// 0) Local loopback login-done confirmation page
 	if (host == "127.0.0.1" || host == "localhost") && strings.HasPrefix(urlPath, "/login-done") {
 		return "login_done_page", ""
+	}
+
+	// 0b) Official Google Gemini Code Assist / Antigravity verification-success landing page
+	if isValidationUnlockURL(snap.URL) {
+		return "validation_unlocked", ""
 	}
 
 	// 1) Antigravity OAuth authorization pages (Step 2: RT Extraction)

@@ -1106,6 +1106,7 @@ type agVerifyModelsResult struct {
 	AccountTier        string                `json:"account_tier,omitempty"`
 	AccountProject     string                `json:"account_project,omitempty"`
 	Onboarded          bool                  `json:"onboarded,omitempty"`
+	ValidationRequired bool                  `json:"validation_required,omitempty"`
 	PreconditionDetail string                `json:"precondition_detail,omitempty"`
 	ValidationURL      string                `json:"validation_url,omitempty"`
 	Results            []LocalModelCheckItem `json:"results"`
@@ -1143,6 +1144,27 @@ func agVerifyModelsLocal(rt string, models []string, mode, proxyURL string) agVe
 
 	client := newLocalOutboundHTTPClient(proxyURL, 16*time.Second)
 	prov := loadAndOnboardAntigravityLocal(client, atRes.AccessToken)
+	if prov.ValidationURL != "" {
+		reason := prov.IneligibleReason
+		if reason == "" {
+			reason = "VALIDATION_REQUIRED: Google 要求先完成人工验证后才能调用 Antigravity 模型"
+		}
+		return agVerifyModelsResult{
+			OK:                 true,
+			FastMode:           fastMode,
+			At:                 time.Now().UTC().Format(time.RFC3339),
+			DurationMs:         time.Since(t0).Milliseconds(),
+			Tested:             0,
+			Usable:             0,
+			AccountTier:        prov.Tier,
+			AccountProject:     prov.Project,
+			Onboarded:          prov.Onboarded,
+			ValidationRequired: true,
+			PreconditionDetail: reason,
+			ValidationURL:      prov.ValidationURL,
+			Results:            []LocalModelCheckItem{},
+		}
+	}
 	type ptPair struct{ proj, tier string }
 	var cands []ptPair
 	addCand := func(p, t string) {
@@ -1325,4 +1347,22 @@ func agVerifyModelsLocal(rt string, models []string, mode, proxyURL string) agVe
 		ValidationURL:      outValURL,
 		Results:            results,
 	}
+}
+
+func agFetchFreshValidationState(rt, proxyURL string) (agProvisionMeta, string, error) {
+	atRes := agRtToAtLocal(rt, proxyURL)
+	if !atRes.OK {
+		return agProvisionMeta{}, "", fmt.Errorf("%s", atRes.Error)
+	}
+	client := newLocalOutboundHTTPClient(proxyURL, 16*time.Second)
+	prov := loadAndOnboardAntigravityLocal(client, atRes.AccessToken)
+	return prov, atRes.AccessToken, nil
+}
+
+func agActivateAndCheckAfterUnlock(rt, expectedPaidTier, proxyURL string) AccountHealthSnapshot {
+	if atRes := agRtToAtLocal(rt, proxyURL); atRes.OK {
+		client := newLocalOutboundHTTPClient(proxyURL, 16*time.Second)
+		_ = loadAndOnboardAntigravityLocal(client, atRes.AccessToken)
+	}
+	return agCheckAccountHealthLocal(rt, expectedPaidTier, proxyURL, true)
 }

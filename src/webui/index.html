@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.6 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.2.0 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.1.6 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.2.0 · ∞ 无限制</span>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
       </header>
@@ -136,8 +136,9 @@
               <div class="field" style="margin-bottom:0">
                 <label for="agVerifyMode">提取后模型验证策略</label>
                 <select id="agVerifyMode" onchange="saveAgVerifyMode()">
-                  <option value="skip" selected>🚀 跳过验模型（提取 RT/AT 秒入库 · 推荐 · 约 1 秒）</option>
-                  <option value="fast">⚡ 极速探活（1~2 核心模型 · 自动检测需验证锁）</option>
+                  <option value="smart" selected>⚡ 智能资格检测（提取秒入库 + 检验证锁 + 自动激活 · 推荐）</option>
+                  <option value="skip">🚀 纯跳过验证（仅提取 RT/AT 秒入库 · 约 1 秒）</option>
+                  <option value="fast">🧪 极速模型探活（1~2 核心模型 · 遇验证锁自动短路）</option>
                   <option value="full">🔍 全量验活（全部 29 模型 · 约 35 秒）</option>
                 </select>
               </div>
@@ -195,7 +196,10 @@
                 <input type="checkbox" id="agUseProxy" checked style="width:auto;margin:0"> 🌐 启用代理池自动分配与出口 IP 去重
               </label>
               <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#fde68a;font-weight:600">
-                <input type="checkbox" id="agKeepBrowser" checked style="width:auto;margin:0"> 📌 不自动关闭谷歌浏览器（完成/验证异常/超时均保留窗口与登录态，随时可重新打开）
+                <input type="checkbox" id="agKeepBrowser" checked style="width:auto;margin:0"> 📌 不自动关闭谷歌浏览器（保留登录态随时可重开）
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#fbbf24;font-weight:600">
+                <input type="checkbox" id="agAutoOpenVal" checked style="width:auto;margin:0"> 🔓 遇到 Google 验证锁自动在原浏览器打开验证页（完成后自动激活复检）
               </label>
             </div>
 
@@ -580,6 +584,7 @@
                 <span class="chip active" data-v="ALL" onclick="setOAuthFilter('ALL')">全部</span>
                 <span class="chip" data-v="parent" onclick="setOAuthFilter('parent')">👑 母账号(锁定)</span>
                 <span class="chip" data-v="child" onclick="setOAuthFilter('child')">🧩 子账号</span>
+                <span class="chip" data-v="need_val" onclick="setOAuthFilter('need_val')">🔓 需验证锁</span>
                 <span class="chip" data-v="valid" onclick="setOAuthFilter('valid')">有效</span>
                 <span class="chip" data-v="bad" onclick="setOAuthFilter('bad')">异常</span>
               </div>
@@ -740,7 +745,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.1.6 MIT Open Source</span>
+      <span class="sb-item mono">v1.2.0 MIT Open Source</span>
     </div>
   </footer>
 </div>

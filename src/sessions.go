@@ -160,10 +160,12 @@ type Session struct {
 	Port             int                 `json:"port"`
 	Stage            string              `json:"stage"` // prepared|login_google|login_done|waiting|code_received|extracting|verifying|done|timeout|cancelled|error
 	FlowMode         string              `json:"flow_mode"`
-	AutoOpen         bool                `json:"auto_open"`
-	AutoPilot        bool                `json:"auto_pilot"`
-	KeepBrowserOpen  bool                `json:"keep_browser_open"`
-	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
+	AutoOpen           bool                `json:"auto_open"`
+	AutoPilot          bool                `json:"auto_pilot"`
+	KeepBrowserOpen    bool                `json:"keep_browser_open"`
+	AutoOpenValidation bool                `json:"auto_open_validation"`
+	ValidationWatching bool                `json:"validation_watching,omitempty"`
+	PausedForCaptcha   bool                `json:"paused_for_captcha,omitempty"`
 	PauseReason      string              `json:"pause_reason,omitempty"`
 	CurrentURL       string              `json:"current_url,omitempty"`
 	ProxyIP          string              `json:"proxy_ip,omitempty"`
@@ -207,10 +209,12 @@ type SessionView struct {
 	Port             int                 `json:"port"`
 	Stage            string              `json:"stage"`
 	FlowMode         string              `json:"flow_mode"`
-	AutoOpen         bool                `json:"auto_open"`
-	AutoPilot        bool                `json:"auto_pilot"`
-	KeepBrowserOpen  bool                `json:"keep_browser_open"`
-	BrowserOpen      bool                `json:"browser_open"`
+	AutoOpen           bool                `json:"auto_open"`
+	AutoPilot          bool                `json:"auto_pilot"`
+	KeepBrowserOpen    bool                `json:"keep_browser_open"`
+	AutoOpenValidation bool                `json:"auto_open_validation"`
+	ValidationWatching bool                `json:"validation_watching,omitempty"`
+	BrowserOpen        bool                `json:"browser_open"`
 	CanReopen        bool                `json:"can_reopen"`
 	PausedForCaptcha bool                `json:"paused_for_captcha,omitempty"`
 	PauseReason      string              `json:"pause_reason,omitempty"`
@@ -432,10 +436,12 @@ func (m *SessionManager) toViewLocked(s *Session) SessionView {
 		Port:             s.Port,
 		Stage:            s.Stage,
 		FlowMode:         s.FlowMode,
-		AutoOpen:         s.AutoOpen,
-		AutoPilot:        s.AutoPilot,
-		KeepBrowserOpen:  s.KeepBrowserOpen,
-		BrowserOpen:      s.jobHandle != 0,
+		AutoOpen:           s.AutoOpen,
+		AutoPilot:          s.AutoPilot,
+		KeepBrowserOpen:    s.KeepBrowserOpen,
+		AutoOpenValidation: s.AutoOpenValidation,
+		ValidationWatching: s.ValidationWatching,
+		BrowserOpen:        s.jobHandle != 0,
 		CanReopen:        true,
 		PausedForCaptcha: s.PausedForCaptcha,
 		PauseReason:      s.PauseReason,
@@ -1970,9 +1976,60 @@ func (m *SessionManager) OpenValidationURL(sessionID string) (*SessionView, stri
 		return nil, "", fmt.Errorf("会话不存在或已过期")
 	}
 	valURL := strings.TrimSpace(s.ValidationURL)
+	savedID := s.SavedAccountID
+	px := s.ActiveProxy
+	if px == "" {
+		px = m.defaultProxy
+	}
+	m.mu.Unlock()
+
+	if savedID != "" && m.vault != nil {
+		if acct, exists := m.vault.GetAccount(savedID); exists && !acct.Deleted && acct.RefreshToken != "" {
+			prov, _, fErr := agFetchFreshValidationState(acct.RefreshToken, px)
+			if fErr != nil && px != m.defaultProxy {
+				prov, _, fErr = agFetchFreshValidationState(acct.RefreshToken, m.defaultProxy)
+			}
+			if fErr == nil {
+				if prov.ValidationURL == "" {
+					snap := agActivateAndCheckAfterUnlock(acct.RefreshToken, acct.TierTag, px)
+					if snap.NetworkErr && px != m.defaultProxy {
+						snap = agActivateAndCheckAfterUnlock(acct.RefreshToken, acct.TierTag, m.defaultProxy)
+					}
+					_, _ = m.vault.UpdateAccountHealth(savedID, snap)
+					m.mu.Lock()
+					var outView SessionView
+					if cur, ok2 := m.sessions[sessionID]; ok2 {
+						cur.ValidationURL = ""
+						cur.ValidationWatching = false
+						cur.Warning = ""
+						cur.ResultText = formatUnlockedResultText(acct.Email, snap)
+						cur.StepHint = cur.ResultText
+						outView = m.toViewLocked(cur)
+					}
+					m.mu.Unlock()
+					return &outView, "✓ 检测到该账号验证锁已解除，已自动激活并更新体检状态！", nil
+				}
+				if isAllowedGoogleValidationURL(prov.ValidationURL) {
+					valURL = prov.ValidationURL
+					m.mu.Lock()
+					if cur, ok2 := m.sessions[sessionID]; ok2 {
+						cur.ValidationURL = valURL
+					}
+					m.mu.Unlock()
+				}
+			}
+		}
+	}
+
 	if !isAllowedGoogleValidationURL(valURL) {
-		m.mu.Unlock()
 		return nil, "", fmt.Errorf("当前会话没有有效的 Google 人工验证链接")
+	}
+
+	m.mu.Lock()
+	s, ok = m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("会话不存在或已过期")
 	}
 	if s.ProfileDir == "" {
 		s.ProfileDir = filepath.Join(m.rootDir, s.ID)
@@ -1988,7 +2045,7 @@ func (m *SessionManager) OpenValidationURL(sessionID string) (*SessionView, stri
 			spec.Wipe()
 		}
 	}
-	px := s.ActiveProxy
+	px = s.ActiveProxy
 	if px == "" {
 		px = m.defaultProxy
 	}
@@ -2006,12 +2063,266 @@ func (m *SessionManager) OpenValidationURL(sessionID string) (*SessionView, stri
 	}
 	cur.Browser = res
 	cur.jobHandle = nextJob
+	cur.StepHint = "🔓 已在原隔离浏览器打开最新 Google 验证页，请手动完成验证；完成后将自动检测激活并刷新额度！"
 	v := m.toViewLocked(cur)
 	m.mu.Unlock()
 	if !res.Launched {
 		return &v, "", fmt.Errorf("打开 Google 验证页失败: %s", res.Error)
 	}
-	return &v, "已在原隔离谷歌浏览器打开 Google 人工验证页（完成验证后即可在账号库点「体检」复查）", nil
+	if savedID != "" {
+		go m.watchValidationUnlock(sessionID, savedID, px)
+	}
+	return &v, "已在原隔离谷歌浏览器打开最新 Google 人工验证页（完成后将自动检测并激活！）", nil
+}
+
+func (m *SessionManager) UnlockAccountValidation(accountID string) (alreadyUnlocked bool, snap *AccountHealthSnapshot, view *SessionView, msg string, err error) {
+	if m.vault == nil {
+		return false, nil, nil, "", fmt.Errorf("本地加密库未初始化")
+	}
+	acct, exists := m.vault.GetAccount(strings.TrimSpace(accountID))
+	if !exists || acct.Deleted || acct.RefreshToken == "" {
+		return false, nil, nil, "", fmt.Errorf("账号不存在或无可用 RT")
+	}
+	px := m.defaultProxy
+
+	prov, _, fErr := agFetchFreshValidationState(acct.RefreshToken, px)
+	if fErr != nil {
+		return false, nil, nil, "", fmt.Errorf("查询账号最新验证状态失败：%v", fErr)
+	}
+	if prov.ValidationURL == "" {
+		hs := agActivateAndCheckAfterUnlock(acct.RefreshToken, acct.TierTag, px)
+		_, _ = m.vault.UpdateAccountHealth(acct.ID, hs)
+		return true, &hs, nil, fmt.Sprintf("✓ %s 验证锁已解除并自动激活（%s）", acct.Email, hs.LivenessLabel), nil
+	}
+	if !isAllowedGoogleValidationURL(prov.ValidationURL) {
+		return false, nil, nil, "", fmt.Errorf("Google 返回的验证链接格式异常")
+	}
+
+	if acct.BrowserSession != "" {
+		m.mu.Lock()
+		if existing, ok := m.sessions[acct.BrowserSession]; ok {
+			existing.ValidationURL = prov.ValidationURL
+			existing.SavedAccountID = acct.ID
+			existing.SavedEmail = acct.Email
+			existing.AccountRole = acct.AccountRole
+			m.mu.Unlock()
+			v, mStr, oErr := m.OpenValidationURL(acct.BrowserSession)
+			return false, nil, v, mStr, oErr
+		}
+		m.mu.Unlock()
+	}
+
+	profileDir := ""
+	if acct.BrowserSession != "" && validSessionIDRe.MatchString(acct.BrowserSession) {
+		cand := filepath.Join(m.rootDir, acct.BrowserSession)
+		if info, stErr := os.Stat(cand); stErr == nil && info.IsDir() {
+			profileDir = cand
+		}
+	}
+	sid := randomHexID("", 12)
+	if profileDir == "" {
+		profileDir = filepath.Join(m.rootDir, "unlock_"+acct.ID)
+		_ = os.MkdirAll(profileDir, 0o700)
+	}
+
+	var fwd *sessionProxyForwarder
+	launchPx := px
+	proxyIP, proxyCountry, proxyRegion, proxySlot := acct.ProxyIP, acct.ProxyCountry, acct.ProxyRegion, ""
+	alloc := allocateSessionProxyLocal(m.vault, sid, acct.Email, m.defaultProxy, false)
+	if alloc.Enabled && alloc.OK && alloc.Proxy != nil {
+		if f, fe := startSessionProxyForwarder(alloc.Proxy, m.defaultProxy); fe == nil {
+			fwd = f
+			launchPx = f.LocalProxyURL()
+			proxyIP = alloc.Proxy.ExitIP
+			proxyCountry = alloc.Proxy.CountryCode
+			proxyRegion = alloc.Proxy.Region
+			proxySlot = alloc.Proxy.Slot
+		}
+		alloc.Proxy.Wipe()
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	slot := m.nextSlot
+	m.nextSlot++
+	s := &Session{
+		ID:                 sid,
+		Slot:               slot,
+		Stage:              "done",
+		FlowMode:           "guided",
+		AutoOpen:           true,
+		KeepBrowserOpen:    true,
+		AutoOpenValidation: true,
+		Note:               "验证解锁 · " + acct.Email,
+		TierTag:            acct.TierTag,
+		AccountRole:        acct.AccountRole,
+		SavedAccountID:     acct.ID,
+		SavedEmail:         acct.Email,
+		LoginDetected:      true,
+		ValidationURL:      prov.ValidationURL,
+		Warning:            "正在等待你在隔离谷歌浏览器中完成 Google 人工验证，跳转成功页后将自动激活并刷新额度！",
+		ResultText:         fmt.Sprintf("🔓 %s · 已打开最新 Google 验证页，等待手动完成验证…", acct.Email),
+		StepHint:           "🔓 请在弹出的隔离谷歌浏览器中完成 Google 验证，完成后自动检测并激活",
+		ProxyIP:            proxyIP,
+		ProxyCountry:       proxyCountry,
+		ProxyRegion:        proxyRegion,
+		ProxySlot:          proxySlot,
+		ActiveProxy:        launchPx,
+		ProfileDir:         profileDir,
+		proxyForwarder:     fwd,
+		CreatedAt:          now,
+		DeadlineAt:         now.Add(5 * time.Minute),
+		FinishedAt:         &now,
+	}
+	m.sessions[sid] = s
+	m.mu.Unlock()
+
+	res, hJob := launchIsolatedBrowser(prov.ValidationURL, launchPx, profileDir, slot)
+	m.mu.Lock()
+	cur := m.sessions[sid]
+	cur.Browser = res
+	cur.jobHandle = hJob
+	v := m.toViewLocked(cur)
+	m.mu.Unlock()
+
+	if !res.Launched {
+		if fwd != nil {
+			fwd.Close()
+		}
+		return false, nil, &v, "", fmt.Errorf("打开隔离浏览器失败: %s", res.Error)
+	}
+	go m.watchValidationUnlock(sid, acct.ID, launchPx)
+	return false, nil, &v, fmt.Sprintf("已在独立隔离谷歌浏览器打开 %s 的最新 Google 验证页（完成后自动激活复检）", acct.Email), nil
+}
+
+func formatUnlockedResultText(email string, snap AccountHealthSnapshot) string {
+	tierStr := snap.Tier
+	if tierStr == "" {
+		tierStr = "free-tier"
+	}
+	q5 := ""
+	if snap.Quota5hPct != nil {
+		q5 = fmt.Sprintf(" · 5H %.0f%%", *snap.Quota5hPct)
+	}
+	if snap.LivenessStatus == "alive" {
+		return fmt.Sprintf("✓ %s · 已解锁并自动激活！（真存活 · %s%s）", email, tierStr, q5)
+	}
+	return fmt.Sprintf("✓ %s · 已完成验证并复检（%s · %s%s）", email, snap.LivenessLabel, tierStr, q5)
+}
+
+func (m *SessionManager) watchValidationUnlock(sessionID, accountID, proxyURL string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.ValidationWatching || s.jobHandle == 0 {
+		m.mu.Unlock()
+		return
+	}
+	s.ValidationWatching = true
+	hJob := s.jobHandle
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		if cur, exists := m.sessions[sessionID]; exists {
+			cur.ValidationWatching = false
+		}
+		m.mu.Unlock()
+	}()
+
+	uia, uiaErr := newUIASession()
+	if uiaErr == nil {
+		defer uia.Close()
+	}
+
+	deadline := time.Now().Add(5 * time.Minute)
+	ticker := time.NewTicker(1200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if time.Now().After(deadline) {
+			return
+		}
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		if !exists || cur.jobHandle == 0 || cur.ValidationURL == "" {
+			m.mu.Unlock()
+			return
+		}
+		hJob = cur.jobHandle
+		m.mu.Unlock()
+
+		hwnd, title := findJobBrowserWindow(hJob)
+		if hwnd == 0 {
+			continue
+		}
+		unlocked := false
+		if uia != nil {
+			if snap := uia.InspectWindow(hwnd, title); snap != nil {
+				if safeURL := sanitizeURLForUI(snap.URL); safeURL != "" {
+					m.mu.Lock()
+					if c2, ok2 := m.sessions[sessionID]; ok2 {
+						c2.CurrentURL = safeURL
+					}
+					m.mu.Unlock()
+				}
+				if isValidationUnlockURL(snap.URL) {
+					unlocked = true
+				}
+			}
+		} else {
+			lowT := strings.ToLower(title)
+			if strings.Contains(lowT, "auth_success") || strings.Contains(lowT, "gemini code assist") {
+				unlocked = true
+			}
+		}
+		if !unlocked {
+			continue
+		}
+
+		m.mu.Lock()
+		if c2, ok2 := m.sessions[sessionID]; ok2 {
+			c2.StepHint = "✓ 检测到 Google 验证完成！正在自动激活（onboardUser）并复检账号资格与 5H 额度…"
+			c2.Warning = "检测到 Google 验证已完成，正在自动激活并复检…"
+		}
+		m.mu.Unlock()
+
+		if m.vault == nil {
+			return
+		}
+		acct, okAcct := m.vault.GetAccount(accountID)
+		if !okAcct || acct.Deleted || acct.RefreshToken == "" {
+			return
+		}
+		var snap AccountHealthSnapshot
+		for attempt := 0; attempt < 3; attempt++ {
+			time.Sleep(time.Duration(1500+attempt*1500) * time.Millisecond)
+			snap = agActivateAndCheckAfterUnlock(acct.RefreshToken, acct.TierTag, proxyURL)
+			if snap.NetworkErr && proxyURL != m.defaultProxy {
+				snap = agActivateAndCheckAfterUnlock(acct.RefreshToken, acct.TierTag, m.defaultProxy)
+			}
+			if snap.LivenessStatus != "validation_required" {
+				break
+			}
+		}
+		_, _ = m.vault.UpdateAccountHealth(accountID, snap)
+
+		m.mu.Lock()
+		if c2, ok2 := m.sessions[sessionID]; ok2 {
+			if snap.LivenessStatus == "validation_required" && isAllowedGoogleValidationURL(snap.ValidationURL) {
+				c2.ValidationURL = snap.ValidationURL
+				c2.Warning = "Google 仍提示需继续完成验证，已自动刷新验证链接，请点击下方按钮重试"
+				c2.ResultText = fmt.Sprintf("✓ %s · RT 已入库（⚠ Google 仍需继续验证）", acct.Email)
+				c2.StepHint = c2.Warning
+			} else {
+				c2.ValidationURL = ""
+				c2.Warning = ""
+				c2.ResultText = formatUnlockedResultText(acct.Email, snap)
+				c2.StepHint = c2.ResultText
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
 }
 
 func (m *SessionManager) Cancel(sessionID string) bool {
@@ -2161,19 +2472,20 @@ func (m *SessionManager) List() ([]SessionView, int) {
 // ---------- Standalone Local Mode (Open Source Unrestricted) ----------
 
 type LocalStartSessionReq struct {
-	Note            string `json:"note"`
-	TierTag         string `json:"tier_tag"`
-	AccountRole     string `json:"account_role"` // ""|parent|child
-	AutoOpen        *bool  `json:"auto_open"`
-	AutoPilot       *bool  `json:"auto_pilot"`
-	KeepBrowserOpen *bool  `json:"keep_browser_open"`
-	FlowMode        string `json:"flow_mode"`
-	VerifyMode      string `json:"verify_mode"`
-	UseProxy        *bool  `json:"use_proxy"`
-	DirectProxy     string `json:"direct_proxy"` // Optional direct custom proxy IP: ip:port / ip:port:user:pass / http://... / socks5://...
-	AccountEmail    string `json:"account_email"`
-	AccountPassword string `json:"account_password"`
-	AccountTOTP     string `json:"account_totp"`
+	Note               string `json:"note"`
+	TierTag            string `json:"tier_tag"`
+	AccountRole        string `json:"account_role"` // ""|parent|child
+	AutoOpen           *bool  `json:"auto_open"`
+	AutoPilot          *bool  `json:"auto_pilot"`
+	KeepBrowserOpen    *bool  `json:"keep_browser_open"`
+	AutoOpenValidation *bool  `json:"auto_open_validation"`
+	FlowMode           string `json:"flow_mode"`
+	VerifyMode         string `json:"verify_mode"` // smart|skip|fast|full
+	UseProxy           *bool  `json:"use_proxy"`
+	DirectProxy        string `json:"direct_proxy"` // Optional direct custom proxy IP: ip:port / ip:port:user:pass / http://... / socks5://...
+	AccountEmail       string `json:"account_email"`
+	AccountPassword    string `json:"account_password"`
+	AccountTOTP        string `json:"account_totp"`
 }
 
 type localOAuthCompleteParams struct {
@@ -2212,8 +2524,8 @@ func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionVi
 		useProxy = *req.UseProxy
 	}
 	verifyMode := strings.ToLower(strings.TrimSpace(req.VerifyMode))
-	if verifyMode != "fast" && verifyMode != "skip" && verifyMode != "full" {
-		verifyMode = "fast"
+	if verifyMode != "smart" && verifyMode != "fast" && verifyMode != "skip" && verifyMode != "full" {
+		verifyMode = "smart"
 	}
 	note := strings.TrimSpace(req.Note)
 	if len(note) > 120 {
@@ -2285,6 +2597,10 @@ func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionVi
 	if req.KeepBrowserOpen != nil {
 		keepBrowserOpen = *req.KeepBrowserOpen
 	}
+	autoOpenVal := true
+	if req.AutoOpenValidation != nil {
+		autoOpenVal = *req.AutoOpenValidation
+	}
 	initRole, okRole := normalizeAccountRole(req.AccountRole)
 	if !okRole {
 		initRole = ""
@@ -2294,6 +2610,7 @@ func (m *SessionManager) StartLocalSession(req LocalStartSessionReq) (*SessionVi
 		s.PKCEVerifier = verifier
 		s.VerifyMode = verifyMode
 		s.KeepBrowserOpen = keepBrowserOpen
+		s.AutoOpenValidation = autoOpenVal
 		s.DirectProxyRaw = directRaw
 		s.AccountRole = initRole
 	}
@@ -2389,6 +2706,104 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		return
 	}
 
+	if p.VerifyMode == "smart" {
+		m.mu.Lock()
+		autoOpenVal := false
+		if cur, ok := m.sessions[p.SessionID]; ok && isActiveStage(cur.Stage) {
+			cur.Stage = "verifying"
+			cur.StepHint = fmt.Sprintf("✓ %s 已提取 RT/AT，正在智能检测账号资格与验证锁（约 1 秒）…", acct.Email)
+			autoOpenVal = cur.AutoOpenValidation && cur.AutoOpen
+		}
+		m.mu.Unlock()
+
+		prov, _, fErr := agFetchFreshValidationState(res.RefreshToken, exchangeProxy)
+		if fErr != nil && exchangeProxy != m.defaultProxy {
+			prov, _, fErr = agFetchFreshValidationState(res.RefreshToken, m.defaultProxy)
+			if fErr == nil {
+				exchangeProxy = m.defaultProxy
+			}
+		}
+		if fErr != nil {
+			m.mu.Lock()
+			if cur, ok := m.sessions[p.SessionID]; ok {
+				cur.Error = ""
+				cur.Warning = "RT 已成功提取并存入本地账号库；资格快检暂未连通，可稍后在账号库点「体检」：" + fErr.Error()
+				cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（资格快检暂未连通）", acct.Email)
+				cur.StepHint = cur.ResultText
+			}
+			m.mu.Unlock()
+			m.Finish(p.SessionID, false)
+			return
+		}
+		if prov.ValidationURL != "" && isAllowedGoogleValidationURL(prov.ValidationURL) {
+			reason := prov.IneligibleReason
+			if reason == "" {
+				reason = "VALIDATION_REQUIRED: Google 要求完成一次人工身份验证后才能使用 Antigravity"
+			}
+			_, _ = m.vault.UpdateAccountHealth(acct.ID, AccountHealthSnapshot{
+				OK:             true,
+				CheckedAt:      time.Now().UTC().Format(time.RFC3339),
+				LivenessStatus: "validation_required",
+				LivenessLabel:  livenessStatusLabel("validation_required"),
+				LivenessDetail: reason,
+				ValidationURL:  prov.ValidationURL,
+				Email:          acct.Email,
+				Tier:           prov.Tier,
+				Project:        prov.Project,
+			})
+			m.mu.Lock()
+			if cur, ok := m.sessions[p.SessionID]; ok {
+				cur.Error = ""
+				cur.ValidationURL = prov.ValidationURL
+				if autoOpenVal {
+					cur.Warning = "RT 已提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），已在原隔离浏览器自动打开验证页，请手动完成验证（完成后自动激活复检）！"
+				} else {
+					cur.Warning = "RT 已提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），点击下方「🔓 去原浏览器完成验证」即可解除锁定（完成后自动激活）！"
+				}
+				cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（⚠ 需完成 Google 人工验证解锁）", acct.Email)
+				cur.StepHint = cur.Warning
+			}
+			m.mu.Unlock()
+			m.Finish(p.SessionID, false)
+			if autoOpenVal {
+				_, _, _ = m.OpenValidationURL(p.SessionID)
+			}
+			return
+		}
+
+		snap := agCheckAccountHealthLocal(res.RefreshToken, p.TierTag, exchangeProxy, false)
+		if snap.NetworkErr && exchangeProxy != m.defaultProxy {
+			snap = agCheckAccountHealthLocal(res.RefreshToken, p.TierTag, m.defaultProxy, false)
+		}
+		if snap.LivenessStatus == "" || snap.LivenessStatus == "unknown" {
+			snap.LivenessStatus = "alive"
+			snap.LivenessLabel = livenessStatusLabel("alive")
+		}
+		_, _ = m.vault.UpdateAccountHealth(acct.ID, snap)
+		tierDisp := snap.Tier
+		if tierDisp == "" {
+			tierDisp = prov.Tier
+		}
+		if tierDisp == "" {
+			tierDisp = "free-tier"
+		}
+		q5 := ""
+		if snap.Quota5hPct != nil {
+			q5 = fmt.Sprintf(" · 5H %.0f%%", *snap.Quota5hPct)
+		}
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			cur.Error = ""
+			cur.Warning = ""
+			cur.ValidationURL = ""
+			cur.ResultText = fmt.Sprintf("✓ %s · RT 已入库 · 资格正常（%s%s）", acct.Email, tierDisp, q5)
+			cur.StepHint = cur.ResultText
+		}
+		m.mu.Unlock()
+		m.Finish(p.SessionID, false)
+		return
+	}
+
 	m.mu.Lock()
 	if cur, ok := m.sessions[p.SessionID]; ok && isActiveStage(cur.Stage) {
 		cur.Stage = "verifying"
@@ -2462,12 +2877,18 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 				"last_error": detail,
 			})
 		}
+		autoOpenVal := false
 		m.mu.Lock()
 		if cur, ok := m.sessions[p.SessionID]; ok {
 			cur.Error = ""
 			cur.ValidationURL = valURL
+			autoOpenVal = valURL != "" && cur.AutoOpenValidation && cur.AutoOpen
 			if valURL != "" {
-				cur.Warning = "RT 已成功提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），点击下方「🔓 去原浏览器完成验证」即可解除锁定。"
+				if autoOpenVal {
+					cur.Warning = "RT 已成功提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），已在原隔离浏览器自动打开验证页，请手动完成验证（完成后自动激活）！"
+				} else {
+					cur.Warning = "RT 已成功提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），点击下方「🔓 去原浏览器完成验证」即可解除锁定。"
+				}
 				cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（⚠ 需完成 Google 人工验证解锁）", acct.Email)
 			} else {
 				cur.Warning = fmt.Sprintf("RT 已成功提取并存入本地账号库；当前模型探活 0/%d（%s），可在账号库点「体检」查看详情。", vRes.Tested, detail)
@@ -2477,6 +2898,9 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 		}
 		m.mu.Unlock()
 		m.Finish(p.SessionID, false)
+		if autoOpenVal {
+			_, _, _ = m.OpenValidationURL(p.SessionID)
+		}
 		return
 	}
 

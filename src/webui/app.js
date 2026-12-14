@@ -18,6 +18,7 @@ let AG_BATCH_LAUNCHING=false;
 const AG_AUTOFILL_BUSY={};
 const AG_CAPTCHA_NOTIFIED={};
 const AG_DONE_NOTIFIED={};
+const AG_VAL_TRACKED={};
 let POLL_TIMER=null, POLL_BUSY=false;
 
 function toast(msg,kind='info'){
@@ -148,10 +149,10 @@ function quickOpenAuthTab(){
 }
 
 // ---------- Verify Mode & Batch Queue (In-Memory Only) ----------
-const VERIFY_MODE_KEY='kp_local_verify_mode_v2';
+const VERIFY_MODE_KEY='kp_local_verify_mode_v3';
 function getAgVerifyMode(){
-  const v=($('#agVerifyMode')?.value)||localStorage.getItem(VERIFY_MODE_KEY)||'skip';
-  return (v==='fast'||v==='skip'||v==='full')?v:'skip';
+  const v=($('#agVerifyMode')?.value)||localStorage.getItem(VERIFY_MODE_KEY)||'smart';
+  return (v==='smart'||v==='fast'||v==='skip'||v==='full')?v:'smart';
 }
 function saveAgVerifyMode(){
   try{localStorage.setItem(VERIFY_MODE_KEY,getAgVerifyMode());}catch(e){}
@@ -159,7 +160,7 @@ function saveAgVerifyMode(){
 function initAgVerifyMode(){
   const sel=$('#agVerifyMode');if(!sel)return;
   const saved=localStorage.getItem(VERIFY_MODE_KEY);
-  sel.value=(saved==='fast'||saved==='skip'||saved==='full')?saved:'skip';
+  sel.value=(saved==='smart'||saved==='fast'||saved==='skip'||saved==='full')?saved:'smart';
 }
 
 function looksLikeProxyToken(tok){
@@ -311,6 +312,7 @@ async function startAgRealLogin(opts){
   const autoPilot=$('#agAutoPilot')?$('#agAutoPilot').checked:true;
   const useProxy=$('#agUseProxy')?$('#agUseProxy').checked:true;
   const keepBrowserOpen=$('#agKeepBrowser')?$('#agKeepBrowser').checked:true;
+  const autoOpenVal=$('#agAutoOpenVal')?$('#agAutoOpenVal').checked:true;
   const verifyMode=getAgVerifyMode();
   const flowMode=(guidedFlow&&autoOpen)?'guided':'direct';
   const cred=(opts&&opts.cred)||popNextCredFromQueue()||null;
@@ -323,6 +325,7 @@ async function startAgRealLogin(opts){
       auto_open:autoOpen,
       auto_pilot:autoPilot,
       keep_browser_open:keepBrowserOpen,
+      auto_open_validation:autoOpenVal,
       flow_mode:flowMode,
       verify_mode:verifyMode,
       use_proxy:useProxy,
@@ -411,7 +414,15 @@ async function pollSessions(){
     renderSessions(list);
 
     let needDashRefresh=false;
+    let watchingCount=0;
     for(const s of list){
+      if(s.validation_watching)watchingCount++;
+      if(s.validation_url)AG_VAL_TRACKED[s.session_id]=true;
+      else if(AG_VAL_TRACKED[s.session_id]&&!s.validation_watching){
+        delete AG_VAL_TRACKED[s.session_id];
+        needDashRefresh=true;
+        if(s.result_text)toast('🔓 窗口 #'+(s.slot+1)+'：'+s.result_text,'ok');
+      }
       if((s.stage==='done'||s.stage==='error')&&!AG_DONE_NOTIFIED[s.session_id]){
         AG_DONE_NOTIFIED[s.session_id]=true;
         needDashRefresh=true;
@@ -423,7 +434,7 @@ async function pollSessions(){
       loadLocalDashboard().catch(()=>{});
       loadProxyConfig().catch(()=>{});
     }
-    if(active>0)ensurePoller();
+    if(active>0||watchingCount>0)ensurePoller();
     else if(POLL_TIMER){clearInterval(POLL_TIMER);POLL_TIMER=null;}
   }finally{
     POLL_BUSY=false;
@@ -518,7 +529,9 @@ function renderSessions(list){
     }else if(s.result_text){
       row2.appendChild(el('span','hint',s.result_text));
     }
-    if(!s.active&&s.browser_open){
+    if(!s.active&&s.validation_watching){
+      row2.appendChild(el('span','b cooldown','🔓 监听验证完成自动激活中…'));
+    }else if(!s.active&&s.browser_open){
       row2.appendChild(el('span','b valid','🌐 浏览器保持打开'));
     }
     card.appendChild(row2);
@@ -582,8 +595,8 @@ function renderSessions(list){
     }else{
       const ops=el('div','actions');
       if(s.validation_url){
-        const bVal=el('button','sm gold','🔓 去原浏览器完成 Google 验证 →');
-        bVal.title='在当前已登录且带专属代理 IP 的隔离谷歌浏览器中直接打开 Google 人工验证链接';
+        const bVal=el('button','sm gold',s.validation_watching?'🔓 重新打开最新验证页 →':'🔓 获取最新链接并在原浏览器验证 →');
+        bVal.title='实时向 Google 获取全新未过期的验证链接，在当前隔离谷歌浏览器中打开并在完成后自动激活复检';
         bVal.onclick=()=>openSessionValidation(s.session_id);
         ops.appendChild(bVal);
       }
@@ -640,9 +653,23 @@ async function setSessionAccountRole(s,role){
 async function openSessionValidation(sessionId){
   try{
     const d=await jpost('/session/open-validation',{session_id:sessionId});
-    toast(d.message||'已在原隔离浏览器打开 Google 验证页','ok');
+    ensurePoller();
+    toast(d.message||'已在原隔离浏览器打开最新 Google 验证页','ok');
     await pollSessions();
+    await loadLocalDashboard().catch(()=>{});
   }catch(e){toast('打开验证页失败：'+e.message,'err');}
+}
+
+async function unlockAccountValidation(a){
+  toast('正在向 Google 获取 '+a.email+' 的最新未过期验证链接…','info');
+  const d=await jpost('/api/local/accounts/'+a.id+'/unlock-validation',{});
+  toast(d.message||'已在独立隔离浏览器打开最新 Google 验证页','ok');
+  if(d.already_unlocked){
+    await loadLocalDashboard();
+    return;
+  }
+  ensurePoller();
+  await pollSessions();
 }
 
 async function reopenSession(sessionId,mode){
@@ -711,7 +738,8 @@ async function loadLocalDashboard(){
   const vOk=STATE.accounts.filter(x=>x.status==='valid').length;
   const pCnt=STATE.accounts.filter(x=>x.account_role==='parent'||x.locked).length;
   const cCnt=STATE.accounts.filter(x=>x.account_role==='child').length;
-  if($('#kOAuthSub'))$('#kOAuthSub').textContent=vOk+' 有效 · '+pCnt+' 👑锁定母号 · '+cCnt+' 子号';
+  const valCnt=STATE.accounts.filter(x=>x.last_health&&x.last_health.liveness_status==='validation_required').length;
+  if($('#kOAuthSub'))$('#kOAuthSub').textContent=vOk+' 有效 · '+pCnt+' 👑锁定母号 · '+cCnt+' 子号'+(valCnt>0?(' · '+valCnt+' 🔓需验证'):'');
   const verified=STATE.accounts.filter(x=>x.last_verification);
   if($('#kVerify')){
     if(verified.length){
@@ -789,6 +817,7 @@ function renderAccounts(){
   const list=STATE.accounts.filter(a=>{
     if(STATE.filter==='parent'&&!(a.account_role==='parent'||a.locked))return false;
     if(STATE.filter==='child'&&a.account_role!=='child')return false;
+    if(STATE.filter==='need_val'&&!(a.last_health&&a.last_health.liveness_status==='validation_required'))return false;
     if(STATE.filter==='valid'&&a.status!=='valid')return false;
     if(STATE.filter==='bad'&&a.status==='valid')return false;
     if(ft&&(a.tier_tag||'')!==ft)return false;
@@ -827,9 +856,20 @@ function renderAccounts(){
         const lb=el('span','b '+(liveCls[h.liveness_status]||''),h.liveness_label||h.liveness_status);
         if(h.liveness_detail)lb.title=h.liveness_detail;
         tdLive.appendChild(lb);
-        if(h.validation_url&&/^https:\/\//i.test(h.validation_url)){
+        if(h.liveness_status==='validation_required'){
+          const ub=el('button','sm gold','🔓 隔离解锁');
+          ub.style.marginLeft='5px';ub.style.padding='2px 7px';ub.style.fontSize='11px';
+          ub.title='实时刷新未过期验证链接，在原隔离谷歌浏览器打开并自动检测激活';
+          ub.onclick=async()=>{ub.disabled=true;try{await unlockAccountValidation(a);}catch(e){toast(e.message,'err');}ub.disabled=false;};
+          tdLive.appendChild(ub);
+        }else if(h.validation_url&&/^https:\/\//i.test(h.validation_url)){
           const lk=el('a','hint',' 去验证↗');lk.href=h.validation_url;lk.target='_blank';lk.rel='noopener noreferrer';lk.style.color='#7dd3fc';
           tdLive.appendChild(lk);
+        }
+        if(h.is_paid_family_active===false&&!h.paid_tier){
+          const ft=el('div','hint','未绑付费/家庭组 (白号更易触发验证锁)');
+          ft.style.fontSize='10.5px';ft.style.marginTop='2px';
+          tdLive.appendChild(ft);
         }
       }else{
         tdLive.appendChild(el('span','b '+a.status,stMap[a.status]||a.status));
