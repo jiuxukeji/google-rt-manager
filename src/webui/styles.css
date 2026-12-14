@@ -375,7 +375,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace;font-size:11.5px}
 .sess-timer{font-family:Consolas,ui-monospace,monospace;font-size:11px;padding:1px 7px;border-radius:4px;background:rgba(56,189,248,.14);color:#7dd3fc}
 .sess-timer.warn{background:var(--warn-bg);color:#fbbf24}
 .sess-timer.crit{background:var(--crit-bg);color:#f87171}
-.mini-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:2px 0}
+.mini-steps{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:2px 0}
 .mstep{font-size:10.5px;text-align:center;padding:3px 5px;border-radius:4px;background:#0a0f18;border:1px solid #1c283d;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mstep.on{background:rgba(56,189,248,.14);border-color:rgba(56,189,248,.45);color:#7dd3fc;font-weight:600}
 .mstep.done{background:var(--ok-bg);border-color:rgba(16,185,129,.38);color:#34d399}

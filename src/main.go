@@ -1,6 +1,6 @@
 //go:build windows
 
-// google转发管理 v1.0.1 — Open Source Unrestricted Local Edition (MIT).
+// google转发管理 v1.1.4 — Open Source Unrestricted Local Edition (MIT).
 // Zero login, zero quota limits, zero card keys, zero cloud dependencies.
 // Unlimited automatic concurrent isolated Chrome windows + direct custom HTTP/SOCKS5/Webshare proxy IP login.
 // Anyone can extract unlimited Google Antigravity refresh tokens, run a local
@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.3"
+const HelperVersion = "1.1.4"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}

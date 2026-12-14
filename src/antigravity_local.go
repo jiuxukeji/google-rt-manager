@@ -1231,7 +1231,7 @@ func agVerifyModelsLocal(rt string, models []string, mode, proxyURL string) agVe
 				if pDisp == "" {
 					pDisp = "无"
 				}
-				precondDetail = fmt.Sprintf("Google 返回 Precondition check failed（tier=%s，project=%s；通常因该账号未通过 Cloud Shell / 反重力资格验证或地区受限）", tDisp, pDisp)
+				precondDetail = fmt.Sprintf("Google 返回 Precondition check failed（tier=%s，project=%s；通常因该账号未通过反重力资格验证或地区受限）", tDisp, pDisp)
 			}
 			if code == 429 && attempt < 3 {
 				waitSec := 1

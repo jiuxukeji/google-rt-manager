@@ -837,7 +837,7 @@ func detectManualChallenge(snap *pageSnapshot, hasTOTP bool) (bool, string) {
 		}
 	}
 
-	// 2) Cloud Shell / Google Cloud verification / CAPTCHA challenges
+	// 2) Other Google verification / CAPTCHA challenges (only if user manually navigates to Cloud Console)
 	if strings.Contains(lowURL, "console.cloud.google.com") || strings.Contains(lowURL, "shell.cloud.google.com") {
 		if containsAny(lowTxt,
 			"recaptcha", "i'm not a robot", "not a robot", "verify you are human", "confirm you're not a robot",
@@ -846,7 +846,7 @@ func detectManualChallenge(snap *pageSnapshot, hasTOTP bool) (bool, string) {
 			"验证您的账号", "验证您的身份", "确认您的身份", "安全检查",
 			"complete the captcha", "完成验证码", "phone verification", "手机验证",
 		) {
-			return true, "Cloud Shell 反重力人机验证"
+			return true, "谷歌人机安全验证"
 		}
 	}
 
@@ -865,12 +865,27 @@ func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason 
 		return "captcha", why
 	}
 
-	lowURL := strings.ToLower(snap.URL)
+	lowURL := strings.ToLower(strings.TrimSpace(snap.URL))
 	lowTxt := snap.AllTextLower
+	parseInput := strings.TrimSpace(snap.URL)
+	if !strings.HasPrefix(lowURL, "http://") && !strings.HasPrefix(lowURL, "https://") {
+		parseInput = "https://" + parseInput
+	}
+	host := ""
+	urlPath := ""
+	if pu, pErr := url.Parse(parseInput); pErr == nil && pu != nil {
+		host = strings.ToLower(pu.Hostname())
+		urlPath = strings.ToLower(pu.Path)
+	}
 
-	// 1) Antigravity OAuth authorization pages (Step 3)
-	if strings.Contains(lowURL, "accounts.google.com") &&
-		(strings.Contains(lowURL, "/o/oauth2/") || strings.Contains(lowURL, "/signin/oauth/") || strings.Contains(lowURL, "/v3/signin/oauth")) {
+	// 0) Local loopback login-done confirmation page
+	if (host == "127.0.0.1" || host == "localhost") && strings.HasPrefix(urlPath, "/login-done") {
+		return "login_done_page", ""
+	}
+
+	// 1) Antigravity OAuth authorization pages (Step 2: RT Extraction)
+	if host == "accounts.google.com" &&
+		(strings.Contains(urlPath, "/o/oauth2/") || strings.Contains(urlPath, "/signin/oauth/") || strings.Contains(urlPath, "/v3/signin/oauth")) {
 		if !snap.HasDocument {
 			return "loading", ""
 		}
@@ -888,20 +903,20 @@ func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason 
 	}
 
 	// 2) Google Sign-In pages (Step 1)
-	if strings.Contains(lowURL, "accounts.google.com") {
+	if host == "accounts.google.com" {
 		if !snap.HasDocument {
 			return "loading", ""
 		}
-		if strings.Contains(lowURL, "/challenge/totp") {
+		if strings.Contains(urlPath, "/challenge/totp") {
 			return "google_totp", ""
 		}
-		if strings.Contains(lowURL, "/challenge/selection") {
+		if strings.Contains(urlPath, "/challenge/selection") {
 			if hasTOTP && containsAny(lowTxt, "authenticator", "身份验证器") {
 				return "google_2fa_select", ""
 			}
 			return "captcha", "谷歌二次验证方式选择"
 		}
-		if strings.Contains(lowURL, "/challenge/pwd") {
+		if strings.Contains(urlPath, "/challenge/pwd") {
 			return "google_password", ""
 		}
 		// Check password Edit first (in case URL didn't update yet)
@@ -918,7 +933,7 @@ func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason 
 			}
 		}
 		// Email identifier page
-		if strings.Contains(lowURL, "/identifier") || strings.Contains(lowURL, "servicelogin") {
+		if strings.Contains(urlPath, "/identifier") || strings.Contains(urlPath, "servicelogin") {
 			for _, ed := range snap.Edits {
 				if !ed.IsPassword && ed.IsEnabled {
 					return "google_email", ""
@@ -926,36 +941,30 @@ func classifyGooglePage(snap *pageSnapshot, hasTOTP bool) (state string, reason 
 			}
 			return "loading", ""
 		}
+		// Post-login Google Account landing URLs on accounts.google.com
+		if strings.HasPrefix(urlPath, "/manageaccount") || strings.HasPrefix(urlPath, "/signoutoptions") {
+			return "google_logged_in", ""
+		}
 		// Post-login speedbump (e.g. passkey / recovery prompt)
-		if containsAny(lowURL, "/speedbump/", "/signin/v2/sl/pwd") {
+		if containsAny(urlPath, "/speedbump/", "/signin/v2/sl/pwd") {
 			return "google_interstitial", ""
 		}
 		return "loading", ""
 	}
 
-	// 3) Post-login Google interstitial domains (gds.google.com / myaccount.google.com)
-	if containsAny(lowURL, "gds.google.com", "myaccount.google.com") {
+	// 3) Post-login Google interstitial domain (gds.google.com passkey/recovery prompt)
+	if host == "gds.google.com" {
 		return "google_interstitial", ""
 	}
 
-	// 4) Cloud Shell / Google Cloud Console (Step 2)
-	if containsAny(lowURL, "console.cloud.google.com", "shell.cloud.google.com") {
+	// 4) Post-login Google Account home (login succeeded; never jump to Cloud Shell!)
+	if host == "myaccount.google.com" && !strings.HasPrefix(urlPath, "/intro") {
 		if !snap.HasDocument {
-			return "cloudshell_loading", ""
+			return "loading", ""
 		}
-		// Check if first-time Google Cloud Welcome / Terms of Service modal is blocking
-		for _, btn := range snap.Buttons {
-			bn := strings.ToLower(strings.TrimSpace(btn.Name))
-			if containsAny(bn, "agree and continue", "同意并继续") {
-				return "cloudshell_tos", ""
-			}
-		}
-		// Check if Cloud Shell has an "Authorize" or "Continue" Cloud Shell prompt button
-		if containsAny(lowTxt, "welcome to cloud shell", "欢迎使用 cloud shell", "open editor", "打开编辑器", "cloud shell terminal", "cloud shell 终端", "your cloud shell machine") {
-			return "cloudshell_ready", ""
-		}
-		return "cloudshell_loading", ""
+		return "google_logged_in", ""
 	}
+	_ = lowURL
 
 	return "loading", ""
 }

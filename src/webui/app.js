@@ -119,7 +119,7 @@ function renderVerificationResult(d){
 }
 
 const PAGE_META={
-  authlab:['多线程授权台','开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 智能托管直开 Cloud Shell'],
+  authlab:['多线程授权台','开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取'],
   platform:['台子号池补号','直接给 RT 一键上号 · 5h 跑完自动冷却回池 · 周额度/禁用/封号秒级切换下一个 RT 顶上'],
   family:['母子家庭组额度','1 母号 + 5 一次性子号 · 实时统计母号还可跑多少额度 · 额度重置/周刷新自动提醒验证全 29 模型'],
   oauth:['本地账号库','Windows DPAPI 本地加密存储 · 集中管理所有提取的 RT 账号、出口 IP 与批量验活'],
@@ -435,9 +435,9 @@ function renderSessions(list){
   grid.innerHTML='';
   const stageText={
     prepared:'准备中',
-    login_google:'① 登录谷歌（直达 Cloud Shell）',
-    verify_cloudshell:'② Cloud Shell 验证中',
-    waiting:'③ 等待授权提取 RT',
+    login_google:'① 登录谷歌账号',
+    login_done:'✓ 登录完成',
+    waiting:'② 等待授权提取 RT',
     code_received:'已捕获回调码',
     extracting:'本机提取 RT/AT…',
     verifying:'探活 / 验模型中…',
@@ -452,7 +452,7 @@ function renderSessions(list){
     const hd=el('div','sess-hd');
     const titleExtra=s.note?(' · '+s.note):(s.account_email?(' · '+s.account_email.split('@')[0]):'');
     hd.appendChild(el('b',null,'窗口 #'+(s.slot+1)+' · :'+s.port+titleExtra));
-    const stCls=isPaused?'warn':(s.stage==='done'?'valid':(s.stage==='timeout'||s.stage==='error'?'revoked':'acc'));
+    const stCls=isPaused?'warn':((s.stage==='done'||s.stage==='login_done')?'valid':(s.stage==='timeout'||s.stage==='error'?'revoked':'acc'));
     const stBadge=el('span','b '+stCls,isPaused?'⚠ 待手动验证':(stageText[s.stage]||s.stage));
     if(isPaused){stBadge.style.background='rgba(245,158,11,.2)';stBadge.style.color='#fde68a';stBadge.style.borderColor='rgba(245,158,11,.5)';}
     hd.appendChild(stBadge);
@@ -470,12 +470,12 @@ function renderSessions(list){
 
     if(s.flow_mode==='guided'){
       const ms=el('div','mini-steps');
-      const stIdx=s.stage==='login_google'?1:(s.stage==='verify_cloudshell'?2:(s.stage==='waiting'||s.stage==='code_received'||s.stage==='extracting'||s.stage==='verifying'?3:(s.stage==='done'?4:0)));
-      ['1. 登录谷歌','2. Cloud Shell 验证','3. 授权提取 RT'].forEach((lbl,idx)=>{
-        const stepNo=idx+1;
-        const cls=stIdx>stepNo?'done':(stIdx===stepNo?'on':'');
-        ms.appendChild(el('div','mstep'+(cls?' '+cls:''),(cls==='done'?'✓ ':'')+lbl));
-      });
+      const step1Cls=s.stage==='login_google'?'on':((s.stage==='login_done'||s.stage==='waiting'||s.stage==='code_received'||s.stage==='extracting'||s.stage==='verifying'||s.stage==='done')?'done':'');
+      const step2Cls=(s.stage==='waiting'||s.stage==='code_received'||s.stage==='extracting'||s.stage==='verifying')?'on':(s.stage==='done'?'done':'');
+      const s1Lbl=step1Cls==='done'?'✓ 1. 登录完成':'1. 登录谷歌';
+      const s2Lbl=step2Cls==='done'?'✓ 2. 授权提取 RT':'2. 授权提取 RT';
+      ms.appendChild(el('div','mstep'+(step1Cls?' '+step1Cls:''),s1Lbl));
+      ms.appendChild(el('div','mstep'+(step2Cls?' '+step2Cls:''),s2Lbl));
       card.appendChild(ms);
     }
 
@@ -493,7 +493,7 @@ function renderSessions(list){
         cm.appendChild(tp);
       }
       cb.appendChild(cm);
-      if(s.active&&s.auto_open&&(s.stage==='login_google'||s.stage==='verify_cloudshell'||s.stage==='waiting')){
+      if(s.active&&s.auto_open&&(s.stage==='login_google'||s.stage==='login_done'||s.stage==='waiting')){
         const af=el('div','actions');
         const busy=AG_AUTOFILL_BUSY[s.session_id]||'';
         if(s.account_email&&s.has_password&&s.stage==='login_google'){
@@ -534,7 +534,7 @@ function renderSessions(list){
     }
     if(s.active&&s.step_hint&&!isPaused){
       const sh=el('div','hint',s.step_hint);
-      sh.style.color=s.stage==='verify_cloudshell'?'#fcd34d':'var(--soft)';
+      sh.style.color=s.stage==='login_done'?'#4ade80':'var(--soft)';
       card.appendChild(sh);
     }
     if(s.error)card.appendChild(el('div','err-txt',s.error));
@@ -542,10 +542,9 @@ function renderSessions(list){
     if(s.active){
       const ops=el('div','actions');
       if(s.stage==='login_google'){
-        const b1=el('button','sm primary','打开 Cloud Shell 验证页 →');b1.onclick=()=>advanceStep(s.session_id,'cloudshell');ops.appendChild(b1);
-        const b2=el('button','sm soft','直接跳授权');b2.onclick=()=>advanceStep(s.session_id,'oauth');ops.appendChild(b2);
-      }else if(s.stage==='verify_cloudshell'){
-        const b1=el('button','sm gold','✓ 已完成验证，跳转授权提取 RT →');b1.onclick=()=>advanceStep(s.session_id,'oauth');ops.appendChild(b1);
+        const b1=el('button','sm primary','下一步：跳转提取 RT →');b1.onclick=()=>advanceStep(s.session_id,'oauth');ops.appendChild(b1);
+      }else if(s.stage==='login_done'){
+        const b1=el('button','sm gold','✓ 登录完成 · 下一步：跳转提取 RT →');b1.onclick=()=>advanceStep(s.session_id,'oauth');ops.appendChild(b1);
       }else if(s.stage==='waiting'&&s.auth_url){
         const b1=el('button','sm primary','复制授权链接');b1.onclick=()=>copyText(s.auth_url,'授权链接已复制');ops.appendChild(b1);
       }
@@ -553,7 +552,7 @@ function renderSessions(list){
       bRe.title='若谷歌浏览器被最小化或误关，点击前置或用原登录态重新打开';
       bRe.onclick=()=>reopenSession(s.session_id,'browser');
       ops.appendChild(bRe);
-      if(s.auto_open&&(s.stage==='login_google'||s.stage==='verify_cloudshell'||s.stage==='waiting')){
+      if(s.auto_open&&(s.stage==='login_google'||s.stage==='login_done'||s.stage==='waiting')){
         const ap=el('button','sm '+(s.auto_pilot?'':'primary'),s.auto_pilot?'暂停托管':'恢复托管');
         ap.onclick=()=>toggleAutoPilot(s.session_id,!s.auto_pilot);ops.appendChild(ap);
       }
@@ -615,7 +614,7 @@ async function toggleAutoPilot(sessionId,enabled){
 async function advanceStep(sessionId,target){
   try{
     await jpost('/session/step',{session_id:sessionId,target});
-    toast(target==='oauth'?'已在隔离浏览器打开授权页':'已在隔离浏览器打开 Cloud Shell 验证页','ok');
+    toast(target==='oauth'?'已在隔离浏览器打开 RT 提取授权页':'已在隔离浏览器打开谷歌登录页','ok');
     await pollSessions();
   }catch(e){toast(e.message,'err');}
 }

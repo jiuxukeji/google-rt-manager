@@ -40,9 +40,6 @@ func TestIsGoogleLoginCompletedTitle(t *testing.T) {
 	}
 
 	shouldAccept := []string{
-		"Google Cloud console - Google Chrome",
-		"Google Cloud 控制台 - Google Chrome",
-		"Cloud Shell - Google Chrome",
 		"Google 账号 - Google Chrome",
 		"首页 - Google 账号 - Google Chrome",
 		"Google 帐户 - Microsoft Edge",
@@ -169,34 +166,63 @@ func TestClassifyGooglePageAndCaptchaPause(t *testing.T) {
 			wantState: "captcha",
 		},
 		{
-			name: "Cloud Shell verification challenge MUST pause",
+			name: "Logged-in Google Account home marks login complete",
 			snap: pageSnapshot{
-				URL:          "https://console.cloud.google.com/welcome/new?cloudshell=true",
+				URL:          "https://myaccount.google.com/?utm_source=sign_in_no_continue&pli=1",
 				HasDocument:  true,
-				AllTextLower: "google cloud console verify your identity recaptcha",
+				AllTextLower: "welcome alice google account",
 			},
 			hasTOTP:   true,
-			wantState: "captcha",
+			wantState: "google_logged_in",
 		},
 		{
-			name: "Cloud Shell Terms of Service modal",
+			name: "Chrome schemeless address bar myaccount.google.com marks login complete",
 			snap: pageSnapshot{
-				URL:         "https://console.cloud.google.com/welcome/new?cloudshell=true",
+				URL:          "myaccount.google.com/?pli=1",
+				HasDocument:  true,
+				AllTextLower: "google 账号",
+			},
+			hasTOTP:   true,
+			wantState: "google_logged_in",
+		},
+		{
+			name: "Logged-out myaccount intro page must NOT mark login complete",
+			snap: pageSnapshot{
+				URL:          "https://myaccount.google.com/intro",
+				HasDocument:  true,
+				AllTextLower: "google account sign in",
+			},
+			hasTOTP:   true,
+			wantState: "loading",
+		},
+		{
+			name: "Sign-in URL carrying continue=myaccount must stay google_email",
+			snap: pageSnapshot{
+				URL:         "accounts.google.com/v3/signin/identifier?continue=https://myaccount.google.com/",
 				HasDocument: true,
-				Buttons:     []uiaButtonInfo{{Name: "同意并继续", IsEnabled: true}},
+				Edits:       []uiaEditInfo{{Name: "电子邮件地址", Automation: "identifierId", IsEnabled: true}},
 			},
 			hasTOTP:   true,
-			wantState: "cloudshell_tos",
+			wantState: "google_email",
 		},
 		{
-			name: "Cloud Shell ready without challenge",
+			name: "Local login-done confirmation page",
 			snap: pageSnapshot{
-				URL:          "https://console.cloud.google.com/welcome/new?cloudshell=true",
-				HasDocument:  true,
-				AllTextLower: "google cloud console welcome to cloud shell open editor",
+				URL:         "http://127.0.0.1:5387/login-done?state=abc123",
+				HasDocument: true,
 			},
 			hasTOTP:   true,
-			wantState: "cloudshell_ready",
+			wantState: "login_done_page",
+		},
+		{
+			name: "Post-login speedbump interstitial on gds.google.com",
+			snap: pageSnapshot{
+				URL:          "https://gds.google.com/web/chip?continue=https://myaccount.google.com/",
+				HasDocument:  true,
+				AllTextLower: "protect your account not now",
+			},
+			hasTOTP:   true,
+			wantState: "google_interstitial",
 		},
 		{
 			name: "OAuth Account Chooser",
@@ -877,4 +903,87 @@ func TestKeepBrowserOpenAndSessionLifecycle(t *testing.T) {
 	if _, err := os.Stat(pdir3); !os.IsNotExist(err) {
 		t.Fatalf("KeepBrowserOpen=false MUST remove profile dir on error")
 	}
+}
+
+func TestLoginDoneToOAuthFlowNoCloudShell(t *testing.T) {
+	if strings.Contains(strings.ToLower(GoogleLoginURL), "cloudshell") || strings.Contains(strings.ToLower(GoogleLoginURL), "console.cloud.google.com") {
+		t.Fatalf("GoogleLoginURL must NOT target Cloud Shell, got %q", GoogleLoginURL)
+	}
+
+	prevCID, prevSec := getActiveOAuthClient()
+	setActiveOAuthClient("123456-test.apps.googleusercontent.com", "test-secret")
+	defer setActiveOAuthClient(prevCID, prevSec)
+
+	tmpDir := t.TempDir()
+	v, err := openLocalVault(filepath.Join(tmpDir, "vault.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := newSessionManager(30*time.Second, "", true, v, 0)
+	defer mgr.ShutdownAll()
+
+	sv, _, err := mgr.Prepare(false, "direct-rt", "pro", &SessionCredentials{Email: "user@gmail.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, challenge, state := generatePKCELocal()
+	authURL := buildAntigravityAuthURL(sv.Port, state, challenge)
+	if _, err := mgr.Launch(sv.ID, authURL, false, "", "guided", false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.mu.Lock()
+	mgr.sessions[sv.ID].Stage = "login_done"
+	mgr.sessions[sv.ID].LoginDetected = true
+	mgr.mu.Unlock()
+
+	if _, err := mgr.AdvanceStep(sv.ID, "cloudshell", false); err == nil {
+		t.Fatalf("expected AdvanceStep(cloudshell) to fail after Cloud Shell removal")
+	}
+
+	noRedirectClient := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	badResp, err := noRedirectClient.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/login-done?state=wrong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid state on /login-done, got %d", badResp.StatusCode)
+	}
+
+	okResp, err := noRedirectClient.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/login-done?state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	bodyStr := string(bodyBytes)
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(bodyStr, "登录完成") || !strings.Contains(bodyStr, "/go-oauth?state="+state) {
+		t.Fatalf("unexpected /login-done response: status=%d body=%s", okResp.StatusCode, bodyStr)
+	}
+
+	goResp, err := noRedirectClient.Get("http://127.0.0.1:" + itoaPort(sv.Port) + "/go-oauth?state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goResp.Body.Close()
+	if goResp.StatusCode != http.StatusFound || goResp.Header.Get("Location") != authURL {
+		t.Fatalf("expected 302 to %s, got status=%d loc=%s", authURL, goResp.StatusCode, goResp.Header.Get("Location"))
+	}
+
+	mgr.mu.Lock()
+	gotStage := mgr.sessions[sv.ID].Stage
+	mgr.mu.Unlock()
+	if gotStage != "waiting" {
+		t.Fatalf("expected session stage to transition to waiting after /go-oauth, got %q", gotStage)
+	}
+}
+
+func itoaPort(p int) string {
+	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }

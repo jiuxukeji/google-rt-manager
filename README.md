@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.1.3）
+# google转发管理（开源免费无限版 · v1.1.4）
 
-[![Version: v1.1.3](https://img.shields.io/badge/Version-v1.1.3-0ea5e9.svg)](#)
+[![Version: v1.1.4](https://img.shields.io/badge/Version-v1.1.4-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
@@ -36,9 +36,9 @@
   2. **按账号行一对一绑定专属 IP**：在批量队列最后一列直接附带该账号专属代理（`邮箱----密码----2FA----socks5://user:pass@ip:port`），精准实现一账号一专属 IP；
   3. **自定义代理 IP 池 + Webshare 美国住宅池全局去重**：支持批量导入自己的 HTTP/SOCKS5 代理列表（DPAPI 加密存储），或接入 Webshare 美国住宅池，按窗口自动轮询探活并基于真实出口 IP 永久去重。
 
-### 4. 直开 Cloud Shell + Win32 UIA 智能托管（安全高效）
+### 4. 极速两步登录提取 RT + Win32 UIA 智能托管（v1.1.4 流程优化）
 - **零 CDP 指纹特征**：不使用 Selenium / Playwright / CDP 远程调试端口，底层通过原生 Windows UI Automation (UIA) + `SendInput` 驱动真实 Chrome/Edge，降低风控触发概率；
-- **全流程自动推进**：直开 Cloud Shell → 自动填入邮箱 / 密码 / RFC 6238 动态 6 位 2FA → 自动推进授权页并捕获本地回环 OAuth 回调；
+- **跳过 Cloud Shell 直达 RT 提取（v1.1.4 新增）**：登录谷歌账号成功后**不再跳转 `console.cloud.google.com/welcome/new?cloudshell=true`**，直接显示 **「✓ 登录完成」**（智能托管开启时自动直接进入下一步 RT 提取授权界面；手动模式停在「✓ 登录完成」页等待点击「下一步：跳转 RT 提取界面 →」）；
 - **严格尊重人工验证**：遇到 reCAPTCHA / 手机验证 / 异常挑战时，自动高亮提示并暂停输入交由人工完成，完成后自动恢复推进直至提取 RT/AT 并按策略（跳过 / 极速 3 秒探活 / 全量 29 模型）验活入库。
 
 ### 5. 台子专用三合一「直接给 RT 秒上号 + 挂 1 补 1 自动切号」
@@ -72,7 +72,7 @@
 
 ## 📊 两种免费形态对比
 
-| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.3`） |
+| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.4`） |
 | :--- | :---: | :---: |
 | 零登录 / 零卡密 / 无限次提取 RT | ✅ 支持（浏览器纯 JS PKCE S256） | ✅ 支持（自动监听本地回调免粘贴） |
 | **∞ 无限制自动并发隔离 Chrome 窗口** | 手动多开浏览器 | ✅ **默认 ∞ 无限制自动并发 + Win32 Job 清理** |
@@ -89,11 +89,11 @@
 ### 方式 A：直接使用开源 HTML 网页版（跨平台免安装）
 1. 在线访问本仓库的 **GitHub Pages**（`https://jiuxukeji.github.io/google-rt-manager/`），或下载仓库后直接双击根目录 **`index.html`**；
 2. 在 **「⚙ 第 0 步：配置 Google OAuth 客户端参数」** 填入您的 Google Desktop OAuth `Client ID` 与 `Client Secret`（开源仓库零内置密钥，仅保存在您的本机浏览器 `localStorage`）；
-3. 点击 **「① 打开 Cloud Shell」** → **「② 生成并打开授权链接」** → 粘贴浏览器回调地址即可无限提取 RT；
+3. 点击 **「① 登录谷歌账号」** → 登录完成后点 **「② 生成并打开 RT 提取授权链接」** → 粘贴浏览器回调地址即可无限提取 RT；
 4. 支持实时 2FA 计算、母子家庭组额度追踪，以及一键导出 **CLIProxyAPI JSON / CSV**。
 
 ### 方式 B：下载无限制开源 `google转发管理.exe`（Windows 10/11 x64）
-1. 前往本仓库 **[Releases (v1.1.3)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
+1. 前往本仓库 **[Releases (v1.1.4)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
 2. **双击直接运行**（无需任何运行库或补丁），自动弹出独立桌面控制台（`http://127.0.0.1:5399/`）；
 3. 首次在界面 **「⚙ Google OAuth 客户端配置」** 填入 `Client ID` 与 `Client Secret`（DPAPI 加密保存于本机），或启动时通过 `--client-id` / `--client-secret` 或环境变量 `AG_OAUTH_CLIENT_ID` / `AG_OAUTH_CLIENT_SECRET` 传入；
 4. 支持以下常用代理直连格式（授权台单条直填 / 批量队列尾列 / 自定义代理池通用）：

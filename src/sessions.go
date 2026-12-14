@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"net/url"
@@ -104,12 +105,11 @@ const (
 	MaxAllowedConcurrency        = 500
 	PortRangeStart               = 5387
 	PortRangeEnd                 = 5450
-	// Strictly hardcoded official Google entry URLs for the guided Cloud Shell workflow:
-	//   Step 1: Directly open Cloud Shell (Google natively redirects unauthenticated Chrome to Sign-In & back)
-	//   Step 2: Cloud Shell landing & anti-gravity verification (pauses on CAPTCHA for user, else auto-continues)
-	//   Step 3: Session's already-validated Antigravity OAuth URL (auto-selects account & consent -> RT/AT)
-	GoogleLoginURL      = "https://accounts.google.com/ServiceLogin?service=cloudconsole&continue=https%3A%2F%2Fconsole.cloud.google.com%2Fwelcome%2Fnew%3Fcloudshell%3Dtrue"
-	CloudShellVerifyURL = "https://console.cloud.google.com/welcome/new?cloudshell=true"
+	// Strictly hardcoded official Google entry URLs for the streamlined 2-step workflow:
+	//   Step 1: Open Google Sign-In directly (after sign-in, lands on Google Account / shows "登录完成" — NEVER opens Cloud Shell!)
+	//   Step 2: Advance directly to the session's pre-validated Antigravity OAuth URL (RT extraction)
+	GoogleLoginURL       = "https://accounts.google.com/"
+	GoogleAccountHomeURL = "https://myaccount.google.com/"
 )
 
 func isGoogleLoginCompletedTitle(rawTitle string) bool {
@@ -140,9 +140,8 @@ func isGoogleLoginCompletedTitle(rawTitle string) bool {
 			return false
 		}
 	}
-	// Match post-login landing title on Cloud Shell / Google Cloud Console / myaccount.google.com
+	// Match post-login landing title on myaccount.google.com / Google Account home
 	for _, okKw := range []string{
-		"google cloud", "cloud shell", "console.cloud.google.com",
 		"google 账号", "google 帐户", "google account",
 		"首页 - google", "home - google", "myaccount.google.com",
 	} {
@@ -153,18 +152,13 @@ func isGoogleLoginCompletedTitle(rawTitle string) bool {
 	return false
 }
 
-func isCloudShellLandingTitle(rawTitle string) bool {
-	low := strings.ToLower(strings.TrimSpace(rawTitle))
-	return strings.Contains(low, "google cloud") || strings.Contains(low, "cloud shell") || strings.Contains(low, "console.cloud.google.com")
-}
-
 var validSessionIDRe = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
 
 type Session struct {
 	ID               string              `json:"session_id"`
 	Slot             int                 `json:"slot"`
 	Port             int                 `json:"port"`
-	Stage            string              `json:"stage"` // prepared|login_google|verify_cloudshell|waiting|code_received|extracting|verifying|done|timeout|cancelled|error
+	Stage            string              `json:"stage"` // prepared|login_google|login_done|waiting|code_received|extracting|verifying|done|timeout|cancelled|error
 	FlowMode         string              `json:"flow_mode"`
 	AutoOpen         bool                `json:"auto_open"`
 	AutoPilot        bool                `json:"auto_pilot"`
@@ -243,7 +237,7 @@ type SessionView struct {
 
 func isActiveStage(stage string) bool {
 	switch stage {
-	case "prepared", "login_google", "verify_cloudshell", "waiting", "code_received", "extracting", "verifying":
+	case "prepared", "login_google", "login_done", "waiting", "code_received", "extracting", "verifying":
 		return true
 	default:
 		return false
@@ -591,6 +585,87 @@ func (m *SessionManager) reclaimTimeout(sessionID string) {
 func (m *SessionManager) startCallbackServerLocked(s *Session, port int, expectedState string, ln net.Listener) error {
 	sessionID := s.ID
 	mux := http.NewServeMux()
+	mux.HandleFunc("/login-done", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedHostHeader(r.Host, port) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+		if expectedState != "" {
+			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		m.mu.Lock()
+		accountEmail := ""
+		if cur, exists := m.sessions[sessionID]; exists && cur.Creds != nil {
+			accountEmail = strings.TrimSpace(cur.Creds.Email)
+		}
+		m.mu.Unlock()
+
+		emailLine := ""
+		if accountEmail != "" {
+			emailLine = fmt.Sprintf(`<div class="acct">当前账号：%s</div>`, html.EscapeString(accountEmail))
+		}
+		nextHref := "/go-oauth?state=" + url.QueryEscape(expectedState)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>✓ 登录完成 — google转发管理</title><style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1220;color:#edf2fc;font-family:system-ui,'Microsoft YaHei',sans-serif;padding:24px;box-sizing:border-box}
+.card{max-width:480px;width:100%%;background:#121b2d;border:1px solid #24344f;border-radius:14px;padding:34px 30px;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.55)}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:999px;background:rgba(16,185,129,.16);border:1px solid rgba(52,211,153,.45);color:#4ade80;font-size:28px;font-weight:700;margin-bottom:14px}
+h1{margin:0 0 8px;font-size:24px;color:#4ade80}
+.acct{display:inline-block;margin:6px 0 10px;padding:4px 12px;border-radius:999px;background:#0c1424;border:1px solid #253654;color:#93c5fd;font-size:13px;font-family:Consolas,monospace}
+p{margin:8px 0 22px;color:#9fb0cc;font-size:14px;line-height:1.65}
+.btn{display:inline-block;padding:12px 26px;border-radius:9px;background:linear-gradient(135deg,#f59e0b,#d97706);color:#0b1220;font-weight:700;font-size:15px;text-decoration:none;box-shadow:0 8px 24px rgba(245,158,11,.28)}
+.btn:hover{filter:brightness(1.06)}
+.tip{margin-top:18px;font-size:12px;color:#64748b}
+</style></head><body><div class="card"><div class="badge">✓</div><h1>登录完成</h1>%s<p>谷歌账号已成功登录（不再跳转 Cloud Shell 页面）。<br>准备好后点击下方按钮，直接进入 <b>RT 提取授权界面</b>。</p><a class="btn" href="%s">下一步：跳转 RT 提取界面 →</a><div class="tip">也可以在桌面控制台窗口卡片点击「下一步：跳转提取 RT」</div></div></body></html>`, emailLine, nextHref)
+	})
+	mux.HandleFunc("/go-oauth", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedHostHeader(r.Host, port) {
+			http.Error(w, "Forbidden Host", http.StatusForbidden)
+			return
+		}
+		if expectedState != "" {
+			gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+			if len(gotState) != len(expectedState) || subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		authURL := ""
+		if exists && isActiveStage(cur.Stage) && cur.AuthURL != "" {
+			authURL = cur.AuthURL
+			cur.Stage = "waiting"
+			cur.LoginDetected = true
+			cur.PausedForCaptcha = false
+			cur.PauseReason = ""
+			cur.StepHint = "第 2 步：已打开 RT 提取授权页，直接选择已登录账号点击「继续/允许」即可自动捕获并提取 RT/AT"
+		}
+		m.mu.Unlock()
+		if authURL == "" {
+			http.Error(w, "Session is no longer active", http.StatusGone)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		http.Redirect(w, r, authURL, http.StatusFound)
+	})
 	mux.HandleFunc("/oauth2callback", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -798,9 +873,9 @@ func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyO
 	if mode == "guided" && autoOpen {
 		s.Stage = "login_google"
 		if s.AutoPilot && s.Creds != nil && s.Creds.Email != "" {
-			s.StepHint = "🤖 智能托管已启动：直开 Cloud Shell → 自动填入账号/密码/2FA（跳验证码自动暂停等你完成，不跳自动完成全部流程）"
+			s.StepHint = "🤖 智能托管已启动：打开谷歌登录页 → 自动填入账号/密码/2FA（跳验证码暂停等你处理）→ 登录完成后直接跳转 RT 提取界面"
 		} else {
-			s.StepHint = "第 1 步：已直开 Cloud Shell（自动跳原生 Google 登录页），登完自动进入 Cloud Shell 验证并推进至提取 RT"
+			s.StepHint = "第 1 步：请在浏览器完成 Google 账号登录，登录成功后直接显示「登录完成」，下一步跳转 RT 提取界面"
 		}
 	} else {
 		s.Stage = "waiting"
@@ -840,10 +915,9 @@ func (m *SessionManager) Launch(sessionID, authURL string, autoOpen bool, proxyO
 	if autoOpen {
 		initialURL := authURL
 		if mode == "guided" {
-			// Directly open CloudShellVerifyURL: unauthenticated fresh Chrome natively redirects to
-			// Google's real accounts.google.com/v3/signin?service=cloudconsole... (no artificial hl=zh-CN)
-			// and lands directly on Cloud Shell once sign-in finishes!
-			initialURL = CloudShellVerifyURL
+			// Directly open Google Sign-In (lands cleanly on Google Account home after sign-in,
+			// NEVER redirecting to console.cloud.google.com/welcome/new?cloudshell=true).
+			initialURL = GoogleLoginURL
 		}
 		res, hJob := launchIsolatedBrowser(initialURL, px, profileDir, slot)
 		s.Browser = res
@@ -885,8 +959,9 @@ func (m *SessionManager) SetAutoPilot(sessionID string, enabled bool) (*SessionV
 //   - Automatically fills Email -> Password -> live RFC 6238 2FA code as each page loads.
 //   - Immediately PAUSES and alerts the user whenever ANY CAPTCHA / reCAPTCHA / human or phone verification appears;
 //     automatically RESUMES the instant the user completes it in the browser!
-//   - On Cloud Shell landing: accepts first-time ToS if shown; pauses if Cloud Shell shows human verification;
-//     once Cloud Shell settles cleanly without challenges, automatically opens OAuth, selects the account, and clicks Continue/Allow!
+//   - Once Google sign-in succeeds (myaccount.google.com), marks the session "login_done" ("✓ 登录完成", NEVER opening Cloud Shell):
+//     - With AutoPilot ON: advances directly to the Antigravity OAuth RT extraction page, selects the account, and clicks Continue/Allow.
+//     - With AutoPilot OFF: shows the local "✓ 登录完成" confirmation screen (with a "下一步：跳转 RT 提取界面 →" button) and waits for the user.
 func (m *SessionManager) runSmartFlow(sessionID string) {
 	uia, err := newUIASession()
 	if err != nil {
@@ -899,22 +974,19 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 	defer ticker.Stop()
 
 	var (
-		emailSentAt        time.Time
-		pwdSentAt          time.Time
-		totpSentAt         time.Time
-		select2faSentAt    time.Time
-		interstitialSentAt time.Time
-		tosSentAt          time.Time
-		startCSButtonAt    time.Time
-		oauthChooserSentAt time.Time
-		oauthConsentSentAt time.Time
-		reloadCount        int
-		lastReloadAt       time.Time
-		cloudShellFirstAt  time.Time
-		cloudShellReadyAt  time.Time
-		wasCaptchaPaused   bool
-		captchaAlerted     bool
-		oauthAdvanced      bool
+		emailSentAt         time.Time
+		pwdSentAt           time.Time
+		totpSentAt          time.Time
+		select2faSentAt     time.Time
+		interstitialSentAt  time.Time
+		oauthChooserSentAt  time.Time
+		oauthConsentSentAt  time.Time
+		reloadCount         int
+		lastReloadAt        time.Time
+		loginDoneAt         time.Time
+		loginDonePageOpened bool
+		captchaAlerted      bool
+		oauthAdvanced       bool
 	)
 
 	setHint := func(hint string) {
@@ -925,10 +997,33 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 		m.mu.Unlock()
 	}
 
+	openLoginDoneTab := func() {
+		m.mu.Lock()
+		cur, exists := m.sessions[sessionID]
+		if !exists || !cur.AutoOpen || cur.ExpectedState == "" || cur.server == nil {
+			m.mu.Unlock()
+			return
+		}
+		doneURL := fmt.Sprintf("http://127.0.0.1:%d/login-done?state=%s", cur.Port, url.QueryEscape(cur.ExpectedState))
+		px := cur.ActiveProxy
+		profileDir := cur.ProfileDir
+		slot := cur.Slot
+		hJob := cur.jobHandle
+		m.mu.Unlock()
+
+		res, nextJob := openURLInBrowserJob(doneURL, px, profileDir, slot, hJob)
+		m.mu.Lock()
+		if cur2, ok2 := m.sessions[sessionID]; ok2 && isActiveStage(cur2.Stage) {
+			cur2.Browser = res
+			cur2.jobHandle = nextJob
+		}
+		m.mu.Unlock()
+	}
+
 	for range ticker.C {
 		m.mu.Lock()
 		s, ok := m.sessions[sessionID]
-		if !ok || s.jobHandle == 0 || (s.Stage != "login_google" && s.Stage != "verify_cloudshell" && s.Stage != "waiting") {
+		if !ok || s.jobHandle == 0 || (s.Stage != "login_google" && s.Stage != "login_done" && s.Stage != "waiting") {
 			m.mu.Unlock()
 			return
 		}
@@ -981,8 +1076,6 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 		// 2) STRICT ANTI-CAPTCHA / MANUAL CHALLENGE PAUSE:
 		// Never click or type on any CAPTCHA/reCAPTCHA/human-verification challenge; hand control to the user!
 		if pageState == "captcha" {
-			wasCaptchaPaused = true
-			cloudShellReadyAt = time.Time{}
 			m.mu.Lock()
 			if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
 				cur.PausedForCaptcha = true
@@ -1009,30 +1102,55 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 			m.mu.Unlock()
 		}
 
-		// 3) Always track login -> Cloud Shell transition accurately via verified URL (even in manual mode)
-		if stage == "login_google" && (pageState == "cloudshell_loading" || pageState == "cloudshell_tos" || pageState == "cloudshell_ready") {
-			if cloudShellFirstAt.IsZero() {
-				cloudShellFirstAt = time.Now()
+		// 3) Track Google login completion -> "login_done" ("✓ 登录完成", NEVER opening Cloud Shell!)
+		if stage == "login_google" && pageState == "google_logged_in" {
+			if loginDoneAt.IsZero() {
+				loginDoneAt = time.Now()
 			}
 			m.mu.Lock()
 			if cur, exists := m.sessions[sessionID]; exists && cur.Stage == "login_google" {
-				cur.Stage = "verify_cloudshell"
+				cur.Stage = "login_done"
 				cur.LoginDetected = true
+				cur.PausedForCaptcha = false
+				cur.PauseReason = ""
 				if cur.AutoPilot {
-					cur.StepHint = "✓ 已登录并直达 Cloud Shell！正在检测是否有验证弹窗（无验证将自动跳转授权提取 RT）…"
+					cur.StepHint = "✓ 谷歌账号登录完成！正在自动跳转 RT 提取界面…"
 				} else {
-					cur.StepHint = "✓ 已检测到进入 Cloud Shell！完成页面验证后点下方「跳转授权提取 RT」"
+					cur.StepHint = "✓ 谷歌账号登录完成！请点击「下一步：跳转提取 RT →」进入授权提取界面"
 				}
 			}
 			m.mu.Unlock()
-			stage = "verify_cloudshell"
+			stage = "login_done"
+			if !autoPilot && !loginDonePageOpened {
+				loginDonePageOpened = true
+				openLoginDoneTab()
+			}
+		}
+
+		// 4) Handle login_done -> either auto-jump to RT extraction (AutoPilot ON) or wait cleanly for user click (AutoPilot OFF)
+		if stage == "login_done" {
+			if !autoPilot {
+				if !loginDonePageOpened {
+					loginDonePageOpened = true
+					openLoginDoneTab()
+				}
+				continue
+			}
+			if loginDoneAt.IsZero() {
+				loginDoneAt = time.Now()
+			}
+			if !oauthAdvanced && time.Since(loginDoneAt) >= 1000*time.Millisecond {
+				oauthAdvanced = true
+				_, _ = m.AdvanceStep(sessionID, "oauth", true)
+			}
+			continue
 		}
 
 		if !autoPilot {
 			continue
 		}
 
-		// 4) Smart Autonomous Step Execution
+		// 5) Smart Autonomous Step Execution
 		switch pageState {
 		case "google_email":
 			if email != "" && emailSentAt.IsZero() {
@@ -1054,7 +1172,7 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 				}, password, true)
 				if err == nil && typed {
 					pwdSentAt = time.Now()
-					setHint("✓ 已自动填入密码，等待 2FA 或直达 Cloud Shell…")
+					setHint("✓ 已自动填入密码，等待 2FA 或登录完成…")
 				}
 			} else if password == "" {
 				m.mu.Lock()
@@ -1095,83 +1213,18 @@ func (m *SessionManager) runSmartFlow(sessionID string) {
 					}, code, true)
 					if tErr == nil && typed {
 						totpSentAt = time.Now()
-						setHint(fmt.Sprintf("✓ 已自动填入 2FA 验证码（%s），等待直达 Cloud Shell…", code))
+						setHint(fmt.Sprintf("✓ 已自动填入 2FA 验证码（%s），等待登录完成…", code))
 					}
 				}
 			}
 
 		case "google_interstitial":
 			if interstitialSentAt.IsZero() || time.Since(interstitialSentAt) > 4*time.Second {
-				lowURL := strings.ToLower(snap.URL)
-				if strings.Contains(lowURL, "myaccount.google.com") {
-					_, _ = m.AdvanceStep(sessionID, "cloudshell", true)
-				} else {
-					_ = uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID, uiaHyperlinkControlTypeID}, func(name, _ string) bool {
-						low := strings.ToLower(strings.TrimSpace(name))
-						return low == "not now" || low == "skip" || low == "以后再说" || low == "暂不" || low == "跳过" || low == "cancel" || low == "取消"
-					})
-				}
-				interstitialSentAt = time.Now()
-			}
-
-		case "cloudshell_tos":
-			if cloudShellFirstAt.IsZero() {
-				cloudShellFirstAt = time.Now()
-			}
-			if tosSentAt.IsZero() || time.Since(tosSentAt) > 5*time.Second {
-				_ = uia.CheckDocCheckBox(hwnd, func(name string) bool {
-					low := strings.ToLower(name)
-					return strings.Contains(low, "terms") || strings.Contains(low, "条款") || strings.Contains(low, "agree") || strings.Contains(low, "同意")
-				})
-				time.Sleep(250 * time.Millisecond)
-				okClick := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
-					low := strings.ToLower(name)
-					return strings.Contains(low, "agree and continue") || strings.Contains(low, "同意并继续")
-				})
-				if okClick {
-					tosSentAt = time.Now()
-					setHint("✓ 已自动同意 Google Cloud 服务条款，等待 Cloud Shell 就绪…")
-				}
-			}
-
-		case "cloudshell_ready":
-			if cloudShellFirstAt.IsZero() {
-				cloudShellFirstAt = time.Now()
-			}
-			if cloudShellReadyAt.IsZero() {
-				cloudShellReadyAt = time.Now()
-				setHint("✓ Cloud Shell 已就绪且无验证码拦截，即将自动跳转授权提取 RT…")
-			}
-			if !oauthAdvanced && time.Since(cloudShellReadyAt) >= 2200*time.Millisecond {
-				oauthAdvanced = true
-				_, _ = m.AdvanceStep(sessionID, "oauth", true)
-			}
-
-		case "cloudshell_loading":
-			if cloudShellFirstAt.IsZero() {
-				cloudShellFirstAt = time.Now()
-			}
-			// If Cloud Shell presents a benign "Start Cloud Shell" button (not a verification dialog), click once
-			if startCSButtonAt.IsZero() && time.Since(cloudShellFirstAt) >= 3*time.Second {
-				okStart := uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID}, func(name, _ string) bool {
+				_ = uia.InvokeDocElement(hwnd, []int32{uiaButtonControlTypeID, uiaHyperlinkControlTypeID}, func(name, _ string) bool {
 					low := strings.ToLower(strings.TrimSpace(name))
-					return low == "start cloud shell" || low == "启动 cloud shell"
+					return low == "not now" || low == "skip" || low == "以后再说" || low == "暂不" || low == "跳过" || low == "cancel" || low == "取消"
 				})
-				if okStart {
-					startCSButtonAt = time.Now()
-					setHint("✓ 已启动 Cloud Shell 面板，正在确认无验证拦截…")
-				}
-			}
-			// If page has cleanly settled on console.cloud.google.com without any CAPTCHA/ToS challenge:
-			// after user finished a CAPTCHA wait 4s; otherwise wait 10s to make sure no delayed verification popup appears.
-			settleWait := 10 * time.Second
-			if wasCaptchaPaused {
-				settleWait = 4 * time.Second
-			}
-			if !oauthAdvanced && snap.HasDocument && time.Since(cloudShellFirstAt) >= settleWait {
-				oauthAdvanced = true
-				setHint("✓ Cloud Shell 已稳定加载且无验证拦截，自动跳转授权提取 RT…")
-				_, _ = m.AdvanceStep(sessionID, "oauth", true)
+				interstitialSentAt = time.Now()
 			}
 
 		case "oauth_chooser":
@@ -1229,16 +1282,39 @@ func (m *SessionManager) watchGoogleLoginFallback(sessionID string) {
 		if isGoogleLoginCompletedTitle(title) {
 			consecutiveHits++
 			if consecutiveHits >= 2 {
-				if isCloudShellLandingTitle(title) {
+				var autoPilot, autoOpen bool
+				var doneURL, px, profileDir string
+				var slot int
+				m.mu.Lock()
+				if cur, exists := m.sessions[sessionID]; exists && cur.Stage == "login_google" {
+					cur.Stage = "login_done"
+					cur.LoginDetected = true
+					autoPilot = cur.AutoPilot
+					autoOpen = cur.AutoOpen
+					if cur.AutoPilot {
+						cur.StepHint = "✓ 谷歌账号登录完成！正在自动跳转 RT 提取界面…"
+					} else {
+						cur.StepHint = "✓ 谷歌账号登录完成！请点击「下一步：跳转提取 RT →」进入授权提取界面"
+						if cur.ExpectedState != "" && cur.server != nil {
+							doneURL = fmt.Sprintf("http://127.0.0.1:%d/login-done?state=%s", cur.Port, url.QueryEscape(cur.ExpectedState))
+							px = cur.ActiveProxy
+							profileDir = cur.ProfileDir
+							slot = cur.Slot
+						}
+					}
+				}
+				m.mu.Unlock()
+				if autoPilot {
+					time.Sleep(1000 * time.Millisecond)
+					_, _ = m.AdvanceStep(sessionID, "oauth", true)
+				} else if autoOpen && doneURL != "" {
+					res, nextJob := openURLInBrowserJob(doneURL, px, profileDir, slot, hJob)
 					m.mu.Lock()
-					if cur, exists := m.sessions[sessionID]; exists && cur.Stage == "login_google" {
-						cur.Stage = "verify_cloudshell"
-						cur.LoginDetected = true
-						cur.StepHint = "✓ 已检测到进入 Cloud Shell 验证页！完成页面验证后点下方「跳转授权提取 RT」"
+					if cur, exists := m.sessions[sessionID]; exists && isActiveStage(cur.Stage) {
+						cur.Browser = res
+						cur.jobHandle = nextJob
 					}
 					m.mu.Unlock()
-				} else {
-					_, _ = m.AdvanceStep(sessionID, "cloudshell", true)
 				}
 				return
 			}
@@ -1378,12 +1454,12 @@ func (m *SessionManager) AutoFill(sessionID, field string, pressEnter bool) (str
 	return "", fmt.Errorf("未知操作")
 }
 
-// AdvanceStep moves an active guided session to Step 2 (hardcoded Cloud Shell Verify URL) or Step 3 (validated OAuth URL).
+// AdvanceStep moves an active guided session between Step 1 (Google Sign-In) and Step 2 (validated OAuth RT extraction).
 // Arbitrary URLs are NEVER accepted — only hardcoded official Google endpoints or the session's pre-validated AuthURL.
 func (m *SessionManager) AdvanceStep(sessionID, target string, autoTriggered bool) (*SessionView, error) {
 	t := strings.ToLower(strings.TrimSpace(target))
-	if t != "cloudshell" && t != "oauth" && t != "login" {
-		return nil, fmt.Errorf("非法的流程步骤目标（仅允许 login / cloudshell / oauth）")
+	if t != "oauth" && t != "login" {
+		return nil, fmt.Errorf("非法的流程步骤目标（仅允许 login / oauth）")
 	}
 
 	m.mu.Lock()
@@ -1399,12 +1475,7 @@ func (m *SessionManager) AdvanceStep(sessionID, target string, autoTriggered boo
 	}
 	// If auto-triggered after user already manually advanced past the expected stage, do not regress stage.
 	if autoTriggered {
-		if t == "cloudshell" && s.Stage != "login_google" {
-			v := m.toViewLocked(s)
-			m.mu.Unlock()
-			return &v, nil
-		}
-		if t == "oauth" && s.Stage != "verify_cloudshell" && s.Stage != "login_google" {
+		if t == "oauth" && s.Stage != "login_done" && s.Stage != "login_google" {
 			v := m.toViewLocked(s)
 			m.mu.Unlock()
 			return &v, nil
@@ -1418,16 +1489,7 @@ func (m *SessionManager) AdvanceStep(sessionID, target string, autoTriggered boo
 	case "login":
 		openURL = GoogleLoginURL
 		s.Stage = "login_google"
-		s.StepHint = "第 1 步：请先在浏览器完成 Google 账号登录，登录完成后将自动打开 Cloud Shell 验证页"
-	case "cloudshell":
-		openURL = CloudShellVerifyURL
-		s.Stage = "verify_cloudshell"
-		s.LoginDetected = true
-		if autoTriggered {
-			s.StepHint = "✓ 已自动检测到谷歌登录完成！已打开 Cloud Shell 验证页，请点击页面验证；完成后点下方「跳转授权提取 RT」"
-		} else {
-			s.StepHint = "第 2 步：已打开 Cloud Shell 验证页，请点击页面完成验证；完成后点下方「跳转授权提取 RT」"
-		}
+		s.StepHint = "第 1 步：请先在浏览器完成 Google 账号登录，登录成功后直接显示「登录完成」，下一步跳转 RT 提取界面"
 	case "oauth":
 		if s.AuthURL == "" {
 			m.mu.Unlock()
@@ -1436,7 +1498,7 @@ func (m *SessionManager) AdvanceStep(sessionID, target string, autoTriggered boo
 		openURL = s.AuthURL
 		s.Stage = "waiting"
 		s.LoginDetected = true
-		s.StepHint = "第 3 步：已打开 Antigravity 授权页，直接选择已登录账号点击「继续/允许」即可自动捕获并提取 RT/AT"
+		s.StepHint = "第 2 步：已打开 RT 提取授权页，直接选择已登录账号点击「继续/允许」即可自动捕获并提取 RT/AT"
 	}
 
 	profileDir := s.ProfileDir
@@ -1647,8 +1709,13 @@ func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, st
 	hJob := s.jobHandle
 
 	if md == "browser" {
-		openURL := CloudShellVerifyURL
-		if s.Stage == "waiting" && s.AuthURL != "" {
+		openURL := GoogleAccountHomeURL
+		if !s.LoginDetected {
+			openURL = GoogleLoginURL
+		}
+		if s.Stage == "login_done" && s.server != nil && s.ExpectedState != "" {
+			openURL = fmt.Sprintf("http://127.0.0.1:%d/login-done?state=%s", s.Port, url.QueryEscape(s.ExpectedState))
+		} else if s.Stage == "waiting" && s.AuthURL != "" {
 			openURL = s.AuthURL
 		}
 		m.mu.Unlock()
@@ -1686,7 +1753,7 @@ func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, st
 	if isActiveStage(s.Stage) {
 		openURL := s.AuthURL
 		if openURL == "" {
-			openURL = CloudShellVerifyURL
+			openURL = GoogleLoginURL
 		}
 		m.mu.Unlock()
 		res, nextJob := openURLInBrowserJob(openURL, px, profileDir, slot, hJob)
@@ -1736,11 +1803,11 @@ func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, st
 		s.VerifyMode = "fast"
 	}
 
-	openURL := CloudShellVerifyURL
+	openURL := GoogleLoginURL
 	if s.LoginDetected {
 		// Account already logged in previously (e.g. failed 0/2 model check) -> jump straight to fresh OAuth consent!
 		s.Stage = "waiting"
-		s.StepHint = "已重新开启授权回调并在原谷歌浏览器打开授权页，请选择账号点击「继续/允许」重新提取 RT/AT"
+		s.StepHint = "已重新开启授权回调并在原谷歌浏览器打开 RT 提取授权页，请选择账号点击「继续/允许」重新提取 RT/AT"
 		openURL = authURL
 	} else {
 		s.Stage = "login_google"
