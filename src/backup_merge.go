@@ -513,6 +513,49 @@ func (v *LocalVault) MergeImportPayload(rawText, passphrase string) (MergeImport
 		}
 	}
 
+	// 1b) Remap & preserve parent-child nesting across machines by email (even when account IDs differ on target PC!)
+	bundleIDToEmail := make(map[string]string)
+	for _, in := range bundle.Accounts {
+		if in.ID != "" && strings.TrimSpace(in.Email) != "" {
+			bundleIDToEmail[in.ID] = strings.ToLower(strings.TrimSpace(in.Email))
+		}
+	}
+	targetParentIDByEmail := make(map[string]string)
+	targetParentIDByID := make(map[string]bool)
+	for _, a := range v.data.Accounts {
+		if !a.Deleted && (a.AccountRole == "parent" || a.Locked) {
+			targetParentIDByEmail[strings.ToLower(strings.TrimSpace(a.Email))] = a.ID
+			targetParentIDByID[a.ID] = true
+		}
+	}
+	for _, in := range bundle.Accounts {
+		if strings.TrimSpace(in.ParentAccountID) == "" {
+			continue
+		}
+		targetPID := ""
+		if pEmail, ok := bundleIDToEmail[in.ParentAccountID]; ok {
+			targetPID = targetParentIDByEmail[pEmail]
+		}
+		if targetPID == "" && targetParentIDByID[in.ParentAccountID] {
+			targetPID = in.ParentAccountID
+		}
+		if targetPID == "" {
+			continue
+		}
+		em := strings.ToLower(strings.TrimSpace(in.Email))
+		for i := range v.data.Accounts {
+			rec := &v.data.Accounts[i]
+			if rec.Deleted || rec.AccountRole == "parent" || rec.Locked || rec.ID == targetPID {
+				continue
+			}
+			if (em != "" && strings.EqualFold(rec.Email, em)) || (in.RefreshToken != "" && rec.RefreshToken == in.RefreshToken) {
+				rec.ParentAccountID = targetPID
+				rec.AccountRole = "child"
+				break
+			}
+		}
+	}
+
 	// 2) Incremental Merge FamilyParents by email (preserves active children & merges standby queue!)
 	for _, fp := range bundle.FamilyParents {
 		em := strings.ToLower(strings.TrimSpace(fp.Email))

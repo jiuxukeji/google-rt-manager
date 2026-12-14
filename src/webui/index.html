@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.2 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.3.3 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.3.2 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.3.3 · ∞ 无限制</span>
           <button class="soft sm" id="btnCheckUpdate" onclick="openUpdateModal()" title="检查在线新版并一键原地更新（100% 保留本地账号、锁定母号与配置）">⬆ 检查更新</button>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
@@ -582,9 +582,10 @@
                 <span class="kbd">Ctrl K</span>
               </div>
               <div class="chips" id="oauthChips">
-                <span class="chip active" data-v="ALL" onclick="setOAuthFilter('ALL')">全部</span>
-                <span class="chip" data-v="parent" onclick="setOAuthFilter('parent')">👑 母账号(锁定)</span>
-                <span class="chip" data-v="child" onclick="setOAuthFilter('child')">🧩 子账号</span>
+                <span class="chip active" data-v="ALL" onclick="setOAuthFilter('ALL')" title="只展示母账号与未分配账号；已拉入母号的子账号默认隐藏在对应母号下">母号 + 未分配</span>
+                <span class="chip" data-v="parent" onclick="setOAuthFilter('parent')">👑 仅母账号</span>
+                <span class="chip" data-v="unassigned" onclick="setOAuthFilter('unassigned')">⏳ 未分配</span>
+                <span class="chip" data-v="child" onclick="setOAuthFilter('child')">🧩 全部子号</span>
                 <span class="chip" data-v="need_val" onclick="setOAuthFilter('need_val')">🔓 需验证锁</span>
                 <span class="chip" data-v="valid" onclick="setOAuthFilter('valid')">有效</span>
                 <span class="chip" data-v="bad" onclick="setOAuthFilter('bad')">异常</span>
@@ -798,7 +799,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.3.2 MIT Open Source</span>
+      <span class="sb-item mono">v1.3.3 MIT Open Source</span>
     </div>
   </footer>
 </div>
@@ -950,6 +951,35 @@
         <button class="sm" onclick="$('#bkImportText').value='';$('#bkMergeOut').innerHTML=''">清空</button>
         <button class="gold" id="btnBkMerge" onclick="runVaultMergeImport()">🔄 执行增量合并更新</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Parent Assign & Hide Child Accounts Modal -->
+<div class="overlay" id="assignChildModal">
+  <div class="modal result-modal" style="max-width:600px">
+    <div class="card-hd">
+      <h2 id="acTitle">👑 母账号拉入并隐藏子账号</h2>
+      <button class="sm" onclick="closeModal('#assignChildModal')">关闭</button>
+    </div>
+    <input type="hidden" id="acParentId">
+    <div class="hint" id="acParentInfo" style="margin-bottom:10px;color:#fde68a;line-height:1.55"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+      <input id="acSearch" autocomplete="off" placeholder="搜索候选账号邮箱 / IP…" oninput="renderAssignChildCandidates()" style="flex:1;min-width:180px">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#7dd3fc;font-weight:500">
+        <input type="checkbox" id="acOnlyUnnoted" checked onchange="renderAssignChildCandidates()" style="width:auto;margin:0"> 仅显示还没备注的未分配账号
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--soft)">
+        <input type="checkbox" id="acSelectAll" onchange="toggleSelectAllAssignCandidates(this.checked)" style="width:auto;margin:0"> 全选
+      </label>
+    </div>
+    <div id="acList" class="assign-list"></div>
+    <div class="hint" style="margin-top:8px;line-height:1.55">
+      说明：选中拉入后，这些账号会自动设为 <b>🧩 子账号</b> 并归属隐藏到该母账号下方；主账号列表默认只展示<b>母账号</b>与<b>未分配账号</b>，点击母账号上的 <b>📂 子账号</b> 徽章可随时展开查看或移出。
+    </div>
+    <div class="actions" style="justify-content:flex-end;margin-top:12px">
+      <button class="sm" onclick="closeModal('#assignChildModal')">取消</button>
+      <button class="gold" id="btnAcSubmit" onclick="submitAssignChildrenToParent()" disabled>✓ 设为子账号并收纳隐藏（已选 0 个）</button>
     </div>
   </div>
 </div>

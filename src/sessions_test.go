@@ -1469,6 +1469,107 @@ func TestVaultNeverSilentlyOverwritesCorruptFileAndAutoRecovers(t *testing.T) {
 	}
 }
 
+func TestParentAssignHideChildrenAndSafeDetach(t *testing.T) {
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "vault_tree.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, _ := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "mom@gmail.com",
+		RefreshToken: "1//0g_mom_tree",
+		AccountRole:  "parent",
+	})
+	otherParent, _ := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "mom2@gmail.com",
+		RefreshToken: "1//0g_mom2_tree",
+		AccountRole:  "parent",
+	})
+	unnoted1, _ := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "free1@gmail.com",
+		RefreshToken: "1//0g_free1_tree",
+	})
+	noted1, _ := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "noted1@gmail.com",
+		RefreshToken: "1//0g_noted1_tree",
+		Note:         "已有备注",
+	})
+
+	// 1) onlyUnnoted=true MUST assign unnoted1, skip noted1, and refuse otherParent (locked parent!)
+	assigned, skipped, err := v.AssignChildrenToParent(parent.ID, []string{unnoted1.ID, noted1.ID, otherParent.ID, parent.ID}, true)
+	if err != nil {
+		t.Fatalf("AssignChildrenToParent failed: %v", err)
+	}
+	if len(assigned) != 1 || assigned[0].Email != "free1@gmail.com" || assigned[0].AccountRole != "child" || assigned[0].ParentAccountID != parent.ID {
+		t.Fatalf("unexpected assigned result: %+v", assigned)
+	}
+	if len(skipped) != 3 {
+		t.Fatalf("expected 3 skipped items (noted, locked parent, self), got %d: %v", len(skipped), skipped)
+	}
+
+	// Verify ListAccounts populates ChildCount=1 on mom and ParentEmail on free1
+	list := v.ListAccounts(false)
+	var gotMom, gotKid LocalAccountView
+	for _, a := range list {
+		if a.ID == parent.ID {
+			gotMom = a
+		}
+		if a.ID == unnoted1.ID {
+			gotKid = a
+		}
+	}
+	if gotMom.ChildCount != 1 || gotKid.ParentAccountID != parent.ID || gotKid.ParentEmail != "mom@gmail.com" {
+		t.Fatalf("unexpected parent-child view link: mom=%+v kid=%+v", gotMom, gotKid)
+	}
+
+	// 2) Cross-machine encrypted backup -> merge into fresh vault MUST preserve parent->child link by email!
+	encBytes, _, err := v.ExportPortableBundle("TreePass#2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vTarget, err := openLocalVault(filepath.Join(t.TempDir(), "vault_tree_target.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vTarget.MergeImportPayload(string(encBytes), "TreePass#2026"); err != nil {
+		t.Fatalf("MergeImportPayload failed: %v", err)
+	}
+	var tMom, tKid LocalAccountView
+	for _, a := range vTarget.ListAccounts(false) {
+		if a.Email == "mom@gmail.com" {
+			tMom = a
+		}
+		if a.Email == "free1@gmail.com" {
+			tKid = a
+		}
+	}
+	if tMom.ChildCount != 1 || tKid.ParentAccountID != tMom.ID || tKid.ParentEmail != "mom@gmail.com" {
+		t.Fatalf("cross-machine merge lost parent-child hierarchy: mom=%+v kid=%+v", tMom, tKid)
+	}
+
+	// 3) DetachChildFromParent restores child to unassigned visible list
+	if _, err := v.DetachChildFromParent(unnoted1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range v.ListAccounts(false) {
+		if a.ID == unnoted1.ID && a.ParentAccountID != "" {
+			t.Fatalf("expected detached child to have empty ParentAccountID")
+		}
+	}
+
+	// 4) Re-assign and demote parent (after confirmUnlock) -> children MUST auto-detach so none become invisible orphans!
+	if _, _, err := v.AssignChildrenToParent(parent.ID, []string{unnoted1.ID, noted1.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v.SetAccountRole(parent.ID, "child", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range v.ListAccounts(false) {
+		if (a.ID == unnoted1.ID || a.ID == noted1.ID) && a.ParentAccountID != "" {
+			t.Fatalf("demoting parent MUST auto-detach child %s!", a.Email)
+		}
+	}
+}
+
 func itoaPort(p int) string {
 	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }

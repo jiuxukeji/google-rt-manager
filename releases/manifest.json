@@ -1,8 +1,8 @@
 {
-    "version":  "1.3.2",
-    "sha256":  "d4528264a1c3ccabc704b9f9d412ed3f7dfdef40f2af74d7e22e3b43adbdd0f6",
-    "size":  9489408,
+    "version":  "1.3.3",
+    "sha256":  "d874c12aabb9f028fd79f27dc7da2c8a20191fa43b0a333026523f4b7e7447fd",
+    "size":  9525760,
     "download_url":  "https://raw.githubusercontent.com/jiuxukeji/google-rt-manager/main/releases/google%E8%BD%AC%E5%8F%91%E7%AE%A1%E7%90%86.exe",
-    "published_at":  "2026-12-14T11:45:55Z",
-    "notes":  "v1.3.2: 数据防覆盖安全加固 — 1. 加密库存在但读取被占用/解密异常时自动重试 5 次、自动留档原文件、自动从 backups/ 恢复，绝不静默以空库启动或覆盖账号库；2. 每日自动留存 DPAPI 快照；3. 彻底隔离持久化账号浏览器目录，永不误清 acct_* 缓存。"
+    "published_at":  "2026-12-14T16:14:23Z",
+    "notes":  "v1.3.3: 母账号拉入隐藏子账号与树形收纳 — 1. 母账号行新增「➕ 拉入子号」弹窗，默认筛选未备注的未分配账号一键设为子账号并收纳隐藏到该母账号下方；2. 本地账号库默认只展示「母账号 + 未分配账号」，点击母账号上的「📁 已隐藏 N 个子号」可随时展开/收起或移出归属；3. 跨机备份合并自动按母号邮箱还原母子归属关系。"
 }

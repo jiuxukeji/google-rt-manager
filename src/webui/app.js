@@ -737,9 +737,10 @@ async function loadLocalDashboard(){
   if($('#kOAuth'))$('#kOAuth').textContent=String(STATE.accounts.length);
   const vOk=STATE.accounts.filter(x=>x.status==='valid').length;
   const pCnt=STATE.accounts.filter(x=>x.account_role==='parent'||x.locked).length;
-  const cCnt=STATE.accounts.filter(x=>x.account_role==='child').length;
+  const hiddenCCnt=STATE.accounts.filter(x=>!(x.account_role==='parent'||x.locked)&&Boolean(x.parent_account_id)).length;
+  const unassCnt=STATE.accounts.filter(x=>!(x.account_role==='parent'||x.locked)&&!x.parent_account_id).length;
   const valCnt=STATE.accounts.filter(x=>x.last_health&&x.last_health.liveness_status==='validation_required').length;
-  if($('#kOAuthSub'))$('#kOAuthSub').textContent=vOk+' 有效 · '+pCnt+' 👑锁定母号 · '+cCnt+' 子号'+(valCnt>0?(' · '+valCnt+' 🔓需验证'):'');
+  if($('#kOAuthSub'))$('#kOAuthSub').textContent=pCnt+' 👑母号 · '+hiddenCCnt+' 已隐藏子号 · '+unassCnt+' 未分配 · '+vOk+' 有效'+(valCnt>0?(' · '+valCnt+' 🔓需验证'):'');
   const verified=STATE.accounts.filter(x=>x.last_verification);
   if($('#kVerify')){
     if(verified.length){
@@ -796,6 +797,14 @@ async function saveOAuthClientConfig(){
   b.disabled=false;b.textContent='保存配置';
 }
 
+const EXPANDED_PARENTS=new Set();
+
+function toggleParentChildrenDrawer(parentId){
+  if(EXPANDED_PARENTS.has(parentId))EXPANDED_PARENTS.delete(parentId);
+  else EXPANDED_PARENTS.add(parentId);
+  renderAccounts();
+}
+
 function renderAccounts(){
   const tiers=new Set(), dates=new Set();
   for(const a of STATE.accounts){
@@ -814,40 +823,108 @@ function renderAccounts(){
   }
   const q=($('#qOAuth')?.value||'').trim().toLowerCase();
   const ft=fT?.value||'', fd=fD?.value||'';
-  const list=STATE.accounts.filter(a=>{
-    if(STATE.filter==='parent'&&!(a.account_role==='parent'||a.locked))return false;
-    if(STATE.filter==='child'&&a.account_role!=='child')return false;
-    if(STATE.filter==='need_val'&&!(a.last_health&&a.last_health.liveness_status==='validation_required'))return false;
-    if(STATE.filter==='valid'&&a.status!=='valid')return false;
-    if(STATE.filter==='bad'&&a.status==='valid')return false;
+
+  const isParentAcct=a=>(a.account_role==='parent'||Boolean(a.locked));
+  const matchesFilters=(a)=>{
     if(ft&&(a.tier_tag||'')!==ft)return false;
     if(fd&&String(a.created_at||'').slice(0,10)!==fd)return false;
-    if(q&&!`${a.email} ${a.proxy_ip||''} ${a.note||''} ${a.tier_tag||''} ${a.account_role||''}`.toLowerCase().includes(q))return false;
+    if(q&&!`${a.email} ${a.proxy_ip||''} ${a.note||''} ${a.tier_tag||''} ${a.account_role||''} ${a.parent_email||''}`.toLowerCase().includes(q))return false;
     return true;
-  });
+  };
+
+  const childrenByParent=new Map();
+  for(const a of STATE.accounts){
+    if(!isParentAcct(a)&&a.parent_account_id){
+      if(!childrenByParent.has(a.parent_account_id))childrenByParent.set(a.parent_account_id,[]);
+      childrenByParent.get(a.parent_account_id).push(a);
+    }
+  }
+
+  const rowsToRender=[];
+  const hierarchicalMode=(STATE.filter==='ALL'||STATE.filter==='parent');
+  if(hierarchicalMode){
+    const parents=[];
+    const unassigned=[];
+    for(const a of STATE.accounts){
+      if(isParentAcct(a)){
+        const kids=childrenByParent.get(a.id)||[];
+        const matchedKids=q||ft||fd?kids.filter(matchesFilters):kids;
+        if(matchesFilters(a)||matchedKids.length>0){
+          parents.push({account:a,kids,matchedKids});
+        }
+      }else if(STATE.filter==='ALL'&&!a.parent_account_id){
+        if(matchesFilters(a))unassigned.push(a);
+      }
+    }
+    for(const p of parents){
+      rowsToRender.push({account:p.account,isNestedChild:false,kids:p.kids});
+      const autoExpandForSearch=Boolean((q||ft||fd)&&p.matchedKids.length>0&&!matchesFilters(p.account));
+      if(EXPANDED_PARENTS.has(p.account.id)||autoExpandForSearch){
+        const showKids=(q||ft||fd)&&!matchesFilters(p.account)?p.matchedKids:p.kids;
+        for(const kid of showKids){
+          rowsToRender.push({account:kid,isNestedChild:true,kids:[]});
+        }
+      }
+    }
+    for(const u of unassigned){
+      rowsToRender.push({account:u,isNestedChild:false,kids:[]});
+    }
+  }else{
+    for(const a of STATE.accounts){
+      if(STATE.filter==='unassigned'&&(isParentAcct(a)||Boolean(a.parent_account_id)))continue;
+      if(STATE.filter==='child'&&(a.account_role!=='child'&&!a.parent_account_id))continue;
+      if(STATE.filter==='need_val'&&!(a.last_health&&a.last_health.liveness_status==='validation_required'))continue;
+      if(STATE.filter==='valid'&&a.status!=='valid')continue;
+      if(STATE.filter==='bad'&&a.status==='valid')continue;
+      if(!matchesFilters(a))continue;
+      rowsToRender.push({account:a,isNestedChild:false,kids:childrenByParent.get(a.id)||[]});
+    }
+  }
+
   const box=$('#oauthContainer');box.innerHTML='';
-  if(!list.length){
-    box.appendChild(el('div','empty',STATE.accounts.length?'没有匹配的账号':'本地账号库暂无账号，切换到左侧「多线程授权台」即可开始提取'));
+  if(!rowsToRender.length){
+    box.appendChild(el('div','empty',STATE.accounts.length?'没有匹配的账号（提示：已收纳隐藏的子账号可点击母账号的「📂 子账号」展开或用搜索框查找）':'本地账号库暂无账号，切换到左侧「多线程授权台」即可开始提取'));
   }else{
     const wrap=el('div','tbl-wrap');
     const tbl=el('table');
-    tbl.innerHTML='<thead><tr><th>邮箱 / 档位</th><th>四维存活</th><th>5H 额度 & 刷新倒计时</th><th>Claude / Gemini</th><th>出口 IP</th><th>RT 预览</th><th>模型</th><th style="text-align:right">操作</th></tr></thead>';
+    tbl.innerHTML='<thead><tr><th>邮箱 / 角色 / 备注</th><th>四维存活</th><th>5H 额度 & 刷新倒计时</th><th>Claude / Gemini</th><th>出口 IP</th><th>RT 预览</th><th>模型</th><th style="text-align:right">操作</th></tr></thead>';
     const tb=el('tbody');
     const stMap={valid:'RT 有效',revoked:'已失效',error:'异常',disabled:'已停用'};
     const liveCls={alive:'valid',banned:'revoked',kicked_from_family:'revoked',revoked:'revoked',validation_required:'cooldown',exhausted_5h:'cooldown',exhausted_weekly:'revoked',network_error:''};
-    for(const a of list){
-      const isParent=a.account_role==='parent'||Boolean(a.locked);
-      const tr=el('tr',isParent?'row-parent':'');
+    for(const item of rowsToRender){
+      const a=item.account;
+      const isParent=isParentAcct(a);
+      const isNested=item.isNestedChild;
+      const kids=item.kids||[];
+      const tr=el('tr',isParent?'row-parent':(isNested?'row-child-nested':''));
       const tdEm=el('td');
       const roleBadges=isParent
         ?'<span class="b parent">👑 母账号</span><span class="b lock">🔒 已锁定</span>'
-        :(a.account_role==='child'?'<span class="b child">🧩 子账号</span>':'<span class="b" style="opacity:.75">未标角色</span>');
-      tdEm.innerHTML='<div>'+escHtml(a.email)+'</div><div class="actions" style="margin-top:3px">'+
+        :(a.account_role==='child'?'<span class="b child">🧩 子账号</span>':'<span class="b" style="opacity:.75">未分配</span>');
+      const branchHtml=isNested?'<span class="tree-branch">└─</span>':'';
+      const parentRefHtml=(!isNested&&a.parent_account_id&&a.parent_email)
+        ?'<span class="b parent" style="font-size:10.5px;padding:1px 6px" title="当前已收纳隐藏在该母账号下">归属: '+escHtml(a.parent_email)+'</span>'
+        :'';
+      const noteHtml=a.note
+        ?'<span class="hint" style="cursor:pointer;text-decoration:underline dotted" data-edit-note="1" title="点击修改备注">📝 '+escHtml(a.note)+'</span>'
+        :'<span class="hint" style="cursor:pointer;opacity:.65" data-edit-note="1" title="点击添加备注">未备注</span>';
+      tdEm.innerHTML='<div>'+branchHtml+escHtml(a.email)+'</div><div class="actions" style="margin-top:3px">'+
         roleBadges+
+        parentRefHtml+
         '<span class="b '+(a.tier_tag?'valid':'')+'" style="cursor:pointer" data-edit-tier="1">'+escHtml(a.tier_tag||'未标档位')+'</span>'+
-        (a.note?'<span class="hint">'+escHtml(a.note)+'</span>':'')+'</div>';
+        noteHtml+'</div>';
       const tierEl=tdEm.querySelector('[data-edit-tier]');
       if(tierEl)tierEl.onclick=()=>editAccountField(a,'tier_tag','会员标签（pro / ultra5x / ultra20x）');
+      const noteEl=tdEm.querySelector('[data-edit-note]');
+      if(noteEl)noteEl.onclick=()=>editAccountField(a,'note','账号备注（留空即清除备注）');
+      if(isParent&&hierarchicalMode){
+        const actRow=tdEm.querySelector('.actions');
+        const isOpen=EXPANDED_PARENTS.has(a.id);
+        const drw=el('button','drawer-toggle'+(isOpen?' open':''), (isOpen?'📂 已展开 ':'📁 已隐藏 ')+kids.length+' 个子号 '+(isOpen?'▾':'▸'));
+        drw.title=kids.length?'点击展开或隐藏收纳在该母账号下的全部子账号':'当前未拉入子账号，可点击右侧「➕ 拉入子号」收纳';
+        drw.onclick=(ev)=>{ev.stopPropagation();if(kids.length===0){openAssignChildModal(a);}else{toggleParentChildrenDrawer(a.id);}};
+        if(actRow)actRow.appendChild(drw);
+      }
       tr.appendChild(tdEm);
 
       const h=a.last_health;
@@ -867,9 +944,9 @@ function renderAccounts(){
           tdLive.appendChild(lk);
         }
         if(h.is_paid_family_active===false&&!h.paid_tier){
-          const ft=el('div','hint','未绑付费/家庭组 (白号更易触发验证锁)');
-          ft.style.fontSize='10.5px';ft.style.marginTop='2px';
-          tdLive.appendChild(ft);
+          const ftNote=el('div','hint','未绑付费/家庭组 (白号更易触发验证锁)');
+          ftNote.style.fontSize='10.5px';ftNote.style.marginTop='2px';
+          tdLive.appendChild(ftNote);
         }
       }else{
         tdLive.appendChild(el('span','b '+a.status,stMap[a.status]||a.status));
@@ -921,7 +998,10 @@ function renderAccounts(){
       const mk=(l,fn,cls,ttl)=>{const b=el('button','sm'+(cls?' '+cls:''),l);if(ttl)b.title=ttl;b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){toast(e.message,'err');}b.disabled=false;};return b;};
       ops.appendChild(mk('🌐 打开谷歌',()=>openAccountGoogleWindow(a,'account'),'primary','直接打开该账号专属隔离谷歌窗口（独立代理与缓存；登录一次后永久记住登录态）'));
       if(isParent){
+        ops.appendChild(mk('➕ 拉入子号',()=>openAssignChildModal(a),'gold','从还没备注的未分配账号中挑选设为子账号并收纳隐藏到该母号下方'));
         ops.appendChild(mk('🔒 转子号',()=>changeAccountRole(a,'child'),'soft'));
+      }else if(a.parent_account_id){
+        ops.appendChild(mk('📤 移出',()=>detachChildFromParent(a),'soft','从母账号下方移出，重新显示回主账号列表'));
       }else{
         ops.appendChild(mk('👑 设母号',()=>changeAccountRole(a,'parent'),'gold'));
         if(a.account_role!=='child'){
@@ -952,6 +1032,122 @@ function renderAccounts(){
     }
     box.appendChild(dh);
   }
+}
+
+const AC_SELECTED_IDS=new Set();
+
+function openAssignChildModal(parentAcct){
+  AC_SELECTED_IDS.clear();
+  if($('#acParentId'))$('#acParentId').value=parentAcct.id;
+  if($('#acTitle'))$('#acTitle').textContent='👑 母账号拉入并隐藏子账号 · '+parentAcct.email;
+  const curKids=STATE.accounts.filter(x=>x.parent_account_id===parentAcct.id).length;
+  if($('#acParentInfo'))$('#acParentInfo').textContent='目标母账号：'+parentAcct.email+'（当前已收纳隐藏 '+curKids+' 个子账号）。请勾选要设为子账号并隐藏归属到该母号下的账号：';
+  if($('#acSearch'))$('#acSearch').value='';
+  if($('#acOnlyUnnoted'))$('#acOnlyUnnoted').checked=true;
+  if($('#acSelectAll'))$('#acSelectAll').checked=false;
+  renderAssignChildCandidates();
+  openModal('#assignChildModal');
+}
+
+function getAssignChildCandidates(){
+  const pid=$('#acParentId')?.value||'';
+  const onlyUnnoted=$('#acOnlyUnnoted')?$('#acOnlyUnnoted').checked:true;
+  const q=($('#acSearch')?.value||'').trim().toLowerCase();
+  return STATE.accounts.filter(a=>{
+    if(a.id===pid)return false;
+    if(a.account_role==='parent'||a.locked)return false;
+    if(a.parent_account_id)return false;
+    if(onlyUnnoted&&String(a.note||'').trim()!=='')return false;
+    if(q&&!`${a.email} ${a.proxy_ip||''} ${a.note||''} ${a.tier_tag||''}`.toLowerCase().includes(q))return false;
+    return true;
+  });
+}
+
+function syncAssignChildSubmitBtn(){
+  const btn=$('#btnAcSubmit');
+  if(!btn)return;
+  const n=AC_SELECTED_IDS.size;
+  btn.textContent='✓ 设为子账号并收纳隐藏（已选 '+n+' 个）';
+  btn.disabled=(n===0);
+}
+
+function toggleSelectAllAssignCandidates(checked){
+  const list=getAssignChildCandidates();
+  for(const a of list){
+    if(checked)AC_SELECTED_IDS.add(a.id);
+    else AC_SELECTED_IDS.delete(a.id);
+  }
+  renderAssignChildCandidates();
+}
+
+function renderAssignChildCandidates(){
+  const box=$('#acList');
+  if(!box)return;
+  const list=getAssignChildCandidates();
+  const visibleIds=new Set(list.map(x=>x.id));
+  for(const id of [...AC_SELECTED_IDS]){if(!visibleIds.has(id))AC_SELECTED_IDS.delete(id);}
+  box.innerHTML='';
+  if(!list.length){
+    const onlyUnnoted=$('#acOnlyUnnoted')?$('#acOnlyUnnoted').checked:true;
+    box.innerHTML='<div class="hint" style="padding:18px;text-align:center">'+(onlyUnnoted
+      ?'当前没有「还没备注的未分配账号」（如果目标账号已经写过备注，可取消勾选上方「仅显示还没备注的未分配账号」）'
+      :'当前没有可拉入的未分配账号（所有非母账号都已归属到对应母号下）')+'</div>';
+    if($('#acSelectAll'))$('#acSelectAll').checked=false;
+    syncAssignChildSubmitBtn();
+    return;
+  }
+  for(const a of list){
+    const checked=AC_SELECTED_IDS.has(a.id);
+    const row=el('label','assign-item'+(checked?' checked':''));
+    const left=el('div','actions');left.style.gap='8px';
+    const cb=el('input');cb.type='checkbox';cb.checked=checked;
+    cb.onchange=()=>{
+      if(cb.checked)AC_SELECTED_IDS.add(a.id);
+      else AC_SELECTED_IDS.delete(a.id);
+      row.classList.toggle('checked',cb.checked);
+      if($('#acSelectAll'))$('#acSelectAll').checked=(list.length>0&&list.every(x=>AC_SELECTED_IDS.has(x.id)));
+      syncAssignChildSubmitBtn();
+    };
+    const info=el('div');
+    const roleTag=a.account_role==='child'?'<span class="b child">🧩 子账号</span>':'<span class="b" style="opacity:.75">未分配</span>';
+    const noteTag=a.note?('<span class="hint">📝 '+escHtml(a.note)+'</span>'):'<span class="b valid" style="font-size:10px;padding:1px 5px">未备注</span>';
+    info.innerHTML='<div class="mono" style="font-size:12.5px">'+escHtml(a.email)+'</div>'+
+      '<div class="actions" style="margin-top:3px">'+roleTag+noteTag+
+      (a.tier_tag?('<span class="b">'+escHtml(a.tier_tag)+'</span>'):'')+
+      (a.proxy_ip?('<span class="ip-badge">🌐 '+escHtml(a.proxy_ip)+'</span>'):'')+'</div>';
+    left.appendChild(cb);left.appendChild(info);
+    const right=el('span','mono hint',a.rt_preview||'');
+    row.appendChild(left);row.appendChild(right);
+    box.appendChild(row);
+  }
+  if($('#acSelectAll'))$('#acSelectAll').checked=(list.length>0&&list.every(x=>AC_SELECTED_IDS.has(x.id)));
+  syncAssignChildSubmitBtn();
+}
+
+async function submitAssignChildrenToParent(){
+  const pid=$('#acParentId')?.value||'';
+  const ids=[...AC_SELECTED_IDS];
+  if(!pid||!ids.length)return;
+  const onlyUnnoted=$('#acOnlyUnnoted')?$('#acOnlyUnnoted').checked:false;
+  const btn=$('#btnAcSubmit');
+  btn.disabled=true;btn.textContent='收纳隐藏中…';
+  try{
+    const d=await jpost('/api/local/accounts/'+pid+'/assign-children',{child_ids:ids,only_unnoted:onlyUnnoted});
+    if(!d.ok)throw new Error(d.error||'拉入失败');
+    closeModal('#assignChildModal');
+    toast('✓ 已将 '+(d.count||ids.length)+' 个账号设为子账号并收纳隐藏到该母账号下！','ok');
+    await loadLocalDashboard();
+  }catch(e){
+    toast(e.message,'err');
+    syncAssignChildSubmitBtn();
+  }
+}
+
+async function detachChildFromParent(a){
+  if(!confirm('将子账号「'+a.email+'」从母账号下方移出，重新显示回主账号列表？'))return;
+  await jpost('/api/local/accounts/'+a.id+'/detach-parent',{clear_role:false});
+  toast('已将 '+a.email+' 移出母号归属并重新显示在主列表','ok');
+  await loadLocalDashboard();
 }
 
 async function openAccountGoogleWindow(a,target){

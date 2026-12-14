@@ -43,6 +43,7 @@ type LocalOAuthAccount struct {
 	Status             string                   `json:"status"` // valid|revoked|error|disabled
 	AccountRole        string                   `json:"account_role,omitempty"` // ""|parent|child
 	Locked             bool                     `json:"locked,omitempty"`
+	ParentAccountID    string                   `json:"parent_account_id,omitempty"` // non-empty when tucked/hidden under a parent account
 	Note               string                   `json:"note"`
 	TierTag            string                   `json:"tier_tag"`
 	BrowserSession     string                   `json:"browser_session"`
@@ -68,6 +69,9 @@ type LocalAccountView struct {
 	Status            string                  `json:"status"`
 	AccountRole       string                  `json:"account_role,omitempty"`
 	Locked            bool                    `json:"locked,omitempty"`
+	ParentAccountID   string                  `json:"parent_account_id,omitempty"`
+	ParentEmail       string                  `json:"parent_email,omitempty"`
+	ChildCount        int                     `json:"child_count,omitempty"`
 	Note              string                  `json:"note"`
 	TierTag           string                  `json:"tier_tag"`
 	BrowserSession    string                  `json:"browser_session"`
@@ -641,6 +645,7 @@ func toAccountView(a LocalOAuthAccount) LocalAccountView {
 		Status:            a.Status,
 		AccountRole:       a.AccountRole,
 		Locked:            a.Locked || a.AccountRole == "parent",
+		ParentAccountID:   a.ParentAccountID,
 		Note:              a.Note,
 		TierTag:           a.TierTag,
 		BrowserSession:    a.BrowserSession,
@@ -678,13 +683,39 @@ func toAccountView(a LocalOAuthAccount) LocalAccountView {
 func (v *LocalVault) ListAccounts(includeDeleted bool) []LocalAccountView {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	activeParents := make(map[string]string)
+	for _, a := range v.data.Accounts {
+		if !a.Deleted && (a.AccountRole == "parent" || a.Locked) {
+			activeParents[a.ID] = a.Email
+		}
+	}
+	childCounts := make(map[string]int)
+	for _, a := range v.data.Accounts {
+		if a.Deleted || a.ParentAccountID == "" {
+			continue
+		}
+		if _, ok := activeParents[a.ParentAccountID]; ok {
+			childCounts[a.ParentAccountID]++
+		}
+	}
 	out := make([]LocalAccountView, 0, len(v.data.Accounts))
 	for i := len(v.data.Accounts) - 1; i >= 0; i-- {
 		a := v.data.Accounts[i]
 		if !includeDeleted && a.Deleted {
 			continue
 		}
-		out = append(out, toAccountView(a))
+		view := toAccountView(a)
+		if view.ParentAccountID != "" {
+			if pEmail, ok := activeParents[view.ParentAccountID]; ok {
+				view.ParentEmail = pEmail
+			} else {
+				view.ParentAccountID = ""
+			}
+		}
+		if view.AccountRole == "parent" || view.Locked {
+			view.ChildCount = childCounts[view.ID]
+		}
+		out = append(out, view)
 	}
 	return out
 }
@@ -838,8 +869,16 @@ func (v *LocalVault) SetAccountRole(id, rawRole string, confirmUnlock bool) (*Lo
 			rec.AccountRole = role
 			if role == "parent" {
 				rec.Locked = true
+				rec.ParentAccountID = ""
 			} else {
 				rec.Locked = false
+				if wasProtected {
+					for j := range v.data.Accounts {
+						if v.data.Accounts[j].ParentAccountID == rec.ID {
+							v.data.Accounts[j].ParentAccountID = ""
+						}
+					}
+				}
 			}
 			if err := v.saveLocked(); err != nil {
 				return nil, false, err
@@ -849,6 +888,115 @@ func (v *LocalVault) SetAccountRole(id, rawRole string, confirmUnlock bool) (*Lo
 		}
 	}
 	return nil, false, nil
+}
+
+func (v *LocalVault) AssignChildrenToParent(parentID string, childIDs []string, onlyUnnoted bool) ([]LocalAccountView, []string, error) {
+	pid := strings.TrimSpace(parentID)
+	if pid == "" {
+		return nil, nil, fmt.Errorf("母账号 ID 不能为空")
+	}
+	if len(childIDs) == 0 {
+		return nil, nil, fmt.Errorf("请至少选择 1 个要拉入的账号")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	var parentRec *LocalOAuthAccount
+	for i := range v.data.Accounts {
+		if v.data.Accounts[i].ID == pid && !v.data.Accounts[i].Deleted {
+			parentRec = &v.data.Accounts[i]
+			break
+		}
+	}
+	if parentRec == nil {
+		return nil, nil, fmt.Errorf("目标母账号不存在或已移除")
+	}
+	if parentRec.AccountRole != "parent" && !parentRec.Locked {
+		return nil, nil, fmt.Errorf("目标账号（%s）不是母账号，请先将其设为母账号", parentRec.Email)
+	}
+
+	seen := make(map[string]bool)
+	assigned := make([]LocalAccountView, 0, len(childIDs))
+	var skipped []string
+	changed := false
+
+	for _, rawCID := range childIDs {
+		cid := strings.TrimSpace(rawCID)
+		if cid == "" || seen[cid] {
+			continue
+		}
+		seen[cid] = true
+		if cid == pid {
+			skipped = append(skipped, "不能把母账号自己拉入为子账号")
+			continue
+		}
+		idx := -1
+		for i := range v.data.Accounts {
+			if v.data.Accounts[i].ID == cid {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 || v.data.Accounts[idx].Deleted {
+			skipped = append(skipped, cid+": 账号不存在或已移除")
+			continue
+		}
+		rec := &v.data.Accounts[idx]
+		if rec.AccountRole == "parent" || rec.Locked {
+			skipped = append(skipped, rec.Email+": 已锁定母账号不可被拉入为子账号")
+			continue
+		}
+		if rec.ParentAccountID != "" && rec.ParentAccountID != pid {
+			skipped = append(skipped, rec.Email+": 已归属其他母账号，请先移出")
+			continue
+		}
+		if onlyUnnoted && strings.TrimSpace(rec.Note) != "" {
+			skipped = append(skipped, rec.Email+": 已有备注，已按仅限未备注规则跳过")
+			continue
+		}
+		rec.AccountRole = "child"
+		rec.Locked = false
+		rec.ParentAccountID = pid
+		changed = true
+		vw := toAccountView(*rec)
+		vw.ParentEmail = parentRec.Email
+		assigned = append(assigned, vw)
+	}
+
+	if len(assigned) == 0 {
+		msg := "没有符合条件的账号可拉入"
+		if len(skipped) > 0 {
+			msg = strings.Join(skipped, "；")
+		}
+		return nil, skipped, fmt.Errorf("%s", msg)
+	}
+	if changed {
+		if err := v.saveLocked(); err != nil {
+			return nil, skipped, err
+		}
+	}
+	return assigned, skipped, nil
+}
+
+func (v *LocalVault) DetachChildFromParent(childID string, clearRole bool) (*LocalAccountView, error) {
+	cid := strings.TrimSpace(childID)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.data.Accounts {
+		if v.data.Accounts[i].ID == cid && !v.data.Accounts[i].Deleted {
+			rec := &v.data.Accounts[i]
+			rec.ParentAccountID = ""
+			if clearRole && rec.AccountRole == "child" && !rec.Locked {
+				rec.AccountRole = ""
+			}
+			if err := v.saveLocked(); err != nil {
+				return nil, err
+			}
+			vw := toAccountView(*rec)
+			return &vw, nil
+		}
+	}
+	return nil, fmt.Errorf("账号不存在或已移除")
 }
 
 func (v *LocalVault) UpdateAccount(id string, patch map[string]string) (*LocalAccountView, error) {
@@ -940,10 +1088,19 @@ func (v *LocalVault) SoftDeleteAccountProtected(id string, confirmParentDelete b
 				}
 			}
 			bs := rec.BrowserSession
+			wasParent := rec.AccountRole == "parent" || rec.Locked
 			rec.Deleted = true
 			rec.DeletedAt = time.Now().UTC().Format(time.RFC3339)
 			rec.RefreshToken = ""
 			rec.Status = "disabled"
+			rec.ParentAccountID = ""
+			if wasParent {
+				for j := range v.data.Accounts {
+					if v.data.Accounts[j].ParentAccountID == rec.ID {
+						v.data.Accounts[j].ParentAccountID = ""
+					}
+				}
+			}
 			return true, false, rec.Email, rec.AccountRole, bs, v.saveLocked()
 		}
 	}

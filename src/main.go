@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-var HelperVersion = "1.3.2"
+var HelperVersion = "1.3.3"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -1876,6 +1876,46 @@ func main() {
 					}
 					if updated == nil {
 						writeJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "账号不存在"})
+						return
+					}
+					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "account": updated})
+					return
+
+				case "assign-children":
+					var body struct {
+						ChildIDs    []string `json:"child_ids"`
+						OnlyUnnoted bool     `json:"only_unnoted"`
+					}
+					if !readJSON(w, r, &body) {
+						return
+					}
+					assigned, skipped, aErr := vault.AssignChildrenToParent(id, body.ChildIDs, body.OnlyUnnoted)
+					if aErr != nil {
+						writeJSON(w, r, http.StatusBadRequest, map[string]any{
+							"ok":      false,
+							"error":   aErr.Error(),
+							"skipped": skipped,
+						})
+						return
+					}
+					writeJSON(w, r, http.StatusOK, map[string]any{
+						"ok":       true,
+						"assigned": assigned,
+						"count":    len(assigned),
+						"skipped":  skipped,
+					})
+					return
+
+				case "detach-parent":
+					var body struct {
+						ClearRole bool `json:"clear_role"`
+					}
+					if !readJSON(w, r, &body) {
+						return
+					}
+					updated, dErr := vault.DetachChildFromParent(id, body.ClearRole)
+					if dErr != nil {
+						writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": dErr.Error()})
 						return
 					}
 					writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "account": updated})
