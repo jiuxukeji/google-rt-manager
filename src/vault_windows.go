@@ -1225,10 +1225,13 @@ func (v *LocalVault) UpdateAccountHealth(id string, snap AccountHealthSnapshot) 
 			case "alive", "exhausted_5h", "exhausted_weekly":
 				rec.Status = "valid"
 				rec.LastError = snap.LivenessDetail
+			case "validation_required":
+				rec.Status = "valid"
+				rec.LastError = snap.LivenessLabel + ": " + snap.LivenessDetail
 			case "revoked":
 				rec.Status = "revoked"
 				rec.LastError = snap.LivenessDetail
-			case "banned", "kicked_from_family", "validation_required":
+			case "banned", "kicked_from_family":
 				rec.Status = "error"
 				rec.LastError = snap.LivenessLabel + ": " + snap.LivenessDetail
 			}

@@ -1118,6 +1118,55 @@ func TestParentRoleLockAndSecondConfirmProtection(t *testing.T) {
 	}
 }
 
+func TestGoogleValidationURLAllowlistAndValidationHealthStatus(t *testing.T) {
+	if !isAllowedGoogleValidationURL("https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini") {
+		t.Fatalf("expected official Google validation URL to be allowed")
+	}
+	if !isAllowedGoogleValidationURL("https://developers.google.com/gemini-code-assist/auth/auth_success_gemini") {
+		t.Fatalf("expected developers.google.com HTTPS URL to be allowed")
+	}
+	for _, bad := range []string{
+		"",
+		"http://accounts.google.com/v3/signin/continue",
+		"https://evil.example.com/accounts.google.com",
+		"javascript:alert(1)",
+		"https://accounts.google.com/foo bar",
+	} {
+		if isAllowedGoogleValidationURL(bad) {
+			t.Fatalf("expected unsafe URL %q to be rejected", bad)
+		}
+	}
+
+	v, err := openLocalVault(filepath.Join(t.TempDir(), "vault_valreq.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, err := v.UpsertAccount(LocalOAuthAccount{
+		Email:        "needval@gmail.com",
+		RefreshToken: "1//0g_valid_rt_need_validation",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := v.UpdateAccountHealth(acct.ID, AccountHealthSnapshot{
+		OK:             true,
+		LivenessStatus: "validation_required",
+		LivenessLabel:  "需人工验证锁",
+		LivenessDetail: "VALIDATION_REQUIRED",
+		ValidationURL:  "https://accounts.google.com/v3/signin/continue?plt=test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != "valid" {
+		t.Fatalf("validation_required account with valid RT MUST keep status=valid (not error), got %q", updated.Status)
+	}
+	removed, _, _, err := v.CleanupRevokedAccounts()
+	if err != nil || removed != 0 {
+		t.Fatalf("CleanupRevokedAccounts MUST NOT remove validation_required valid RT, got removed=%d err=%v", removed, err)
+	}
+}
+
 func itoaPort(p int) string {
 	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }

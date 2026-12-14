@@ -179,6 +179,8 @@ type Session struct {
 	AuthURL          string              `json:"auth_url,omitempty"`
 	Code             string              `json:"code,omitempty"`
 	Error            string              `json:"error,omitempty"`
+	Warning          string              `json:"warning,omitempty"`
+	ValidationURL    string              `json:"validation_url,omitempty"`
 	ResultText       string              `json:"result_text,omitempty"`
 	StepHint         string              `json:"step_hint,omitempty"`
 	LoginDetected    bool                `json:"login_detected,omitempty"`
@@ -225,6 +227,8 @@ type SessionView struct {
 	AuthURL          string              `json:"auth_url,omitempty"`
 	Code             string              `json:"code,omitempty"`
 	Error            string              `json:"error,omitempty"`
+	Warning          string              `json:"warning,omitempty"`
+	ValidationURL    string              `json:"validation_url,omitempty"`
 	ResultText       string              `json:"result_text,omitempty"`
 	StepHint         string              `json:"step_hint,omitempty"`
 	LoginDetected    bool                `json:"login_detected,omitempty"`
@@ -448,6 +452,8 @@ func (m *SessionManager) toViewLocked(s *Session) SessionView {
 		AuthURL:          s.AuthURL,
 		Code:             s.Code,
 		Error:            s.Error,
+		Warning:          s.Warning,
+		ValidationURL:    s.ValidationURL,
 		ResultText:       s.ResultText,
 		StepHint:         s.StepHint,
 		LoginDetected:    s.LoginDetected,
@@ -1885,6 +1891,8 @@ func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, st
 	s.PKCEVerifier = verifier
 	s.Code = ""
 	s.Error = ""
+	s.Warning = ""
+	s.ValidationURL = ""
 	s.ResultText = ""
 	s.FinishedAt = nil
 	s.PausedForCaptcha = false
@@ -1939,6 +1947,71 @@ func (m *SessionManager) ReopenSession(sessionID, mode string) (*SessionView, st
 		go m.runSmartFlow(sessionID)
 	}
 	return &v, "已重新开启授权监听并在原谷歌浏览器打开页面（保留原登录态与代理）", nil
+}
+
+func isAllowedGoogleValidationURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 2048 || hasControlOrSpace(s) {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "accounts.google.com" || host == "developers.google.com" || host == "myaccount.google.com"
+}
+
+func (m *SessionManager) OpenValidationURL(sessionID string) (*SessionView, string, error) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("会话不存在或已过期")
+	}
+	valURL := strings.TrimSpace(s.ValidationURL)
+	if !isAllowedGoogleValidationURL(valURL) {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("当前会话没有有效的 Google 人工验证链接")
+	}
+	if s.ProfileDir == "" {
+		s.ProfileDir = filepath.Join(m.rootDir, s.ID)
+	}
+	_ = os.MkdirAll(s.ProfileDir, 0o700)
+	s.KeepBrowserOpen = true
+	if s.proxyForwarder == nil && strings.TrimSpace(s.DirectProxyRaw) != "" {
+		if spec, pErr := parseDirectProxySpec(s.DirectProxyRaw); pErr == nil {
+			if fwd, fErr := startSessionProxyForwarder(spec, m.defaultProxy); fErr == nil {
+				s.proxyForwarder = fwd
+				s.ActiveProxy = fwd.LocalProxyURL()
+			}
+			spec.Wipe()
+		}
+	}
+	px := s.ActiveProxy
+	if px == "" {
+		px = m.defaultProxy
+	}
+	profileDir := s.ProfileDir
+	slot := s.Slot
+	hJob := s.jobHandle
+	m.mu.Unlock()
+
+	res, nextJob := openURLInBrowserJob(valURL, px, profileDir, slot, hJob)
+	m.mu.Lock()
+	cur, exists := m.sessions[sessionID]
+	if !exists {
+		m.mu.Unlock()
+		return nil, "", fmt.Errorf("会话不存在")
+	}
+	cur.Browser = res
+	cur.jobHandle = nextJob
+	v := m.toViewLocked(cur)
+	m.mu.Unlock()
+	if !res.Launched {
+		return &v, "", fmt.Errorf("打开 Google 验证页失败: %s", res.Error)
+	}
+	return &v, "已在原隔离谷歌浏览器打开 Google 人工验证页（完成验证后即可在账号库点「体检」复查）", nil
 }
 
 func (m *SessionManager) Cancel(sessionID string) bool {
@@ -2334,13 +2407,21 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 	if !vRes.OK {
 		errTxt := vRes.Error
 		if errTxt == "" {
-			errTxt = "模型验证请求失败"
+			errTxt = "模型探活请求暂未连通"
 		}
 		_, _ = m.vault.UpdateAccount(acct.ID, map[string]string{
-			"status":     "error",
-			"last_error": errTxt,
+			"status":     "valid",
+			"last_error": "RT 已入库；模型探活失败: " + errTxt,
 		})
-		m.concludeLocalError(p.SessionID, errTxt, fmt.Sprintf("✗ %s · %s", acct.Email, errTxt))
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			cur.Error = ""
+			cur.Warning = "RT 已成功提取并存入本地账号库；但后续模型探活暂未连通：" + errTxt
+			cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（模型探活暂未连通，可在账号库复查）", acct.Email)
+			cur.StepHint = cur.ResultText
+		}
+		m.mu.Unlock()
+		m.Finish(p.SessionID, false)
 		return
 	}
 
@@ -2357,13 +2438,45 @@ func (m *SessionManager) completeLocalOAuthSession(p localOAuthCompleteParams) {
 	if vRes.Usable == 0 {
 		detail := vRes.PreconditionDetail
 		if detail == "" {
-			detail = fmt.Sprintf("模型探活 0/%d 可用，该账号未通过 Antigravity 模型调用校验", vRes.Tested)
+			detail = fmt.Sprintf("模型探活 0/%d 可用，可稍后在账号库点击「体检」复查", vRes.Tested)
 		}
-		_, _ = m.vault.UpdateAccount(acct.ID, map[string]string{
-			"status":     "error",
-			"last_error": detail,
-		})
-		m.concludeLocalError(p.SessionID, detail, fmt.Sprintf("✗ %s · 0/%d 模型可用（已保存诊断记录 · 浏览器已保留）", acct.Email, vRes.Tested))
+		valURL := strings.TrimSpace(vRes.ValidationURL)
+		if valURL != "" && !isAllowedGoogleValidationURL(valURL) {
+			valURL = ""
+		}
+		if valURL != "" {
+			_, _ = m.vault.UpdateAccountHealth(acct.ID, AccountHealthSnapshot{
+				OK:             true,
+				CheckedAt:      time.Now().UTC().Format(time.RFC3339),
+				LivenessStatus: "validation_required",
+				LivenessLabel:  livenessStatusLabel("validation_required"),
+				LivenessDetail: detail,
+				ValidationURL:  valURL,
+				Email:          acct.Email,
+				Tier:           vRes.AccountTier,
+				Project:        vRes.AccountProject,
+			})
+		} else {
+			_, _ = m.vault.UpdateAccount(acct.ID, map[string]string{
+				"status":     "valid",
+				"last_error": detail,
+			})
+		}
+		m.mu.Lock()
+		if cur, ok := m.sessions[p.SessionID]; ok {
+			cur.Error = ""
+			cur.ValidationURL = valURL
+			if valURL != "" {
+				cur.Warning = "RT 已成功提取入库！Google 返回 VALIDATION_REQUIRED（需人工验证锁），点击下方「🔓 去原浏览器完成验证」即可解除锁定。"
+				cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（⚠ 需完成 Google 人工验证解锁）", acct.Email)
+			} else {
+				cur.Warning = fmt.Sprintf("RT 已成功提取并存入本地账号库；当前模型探活 0/%d（%s），可在账号库点「体检」查看详情。", vRes.Tested, detail)
+				cur.ResultText = fmt.Sprintf("✓ %s · RT 已提取入库（模型探活 0/%d · RT 已保存）", acct.Email, vRes.Tested)
+			}
+			cur.StepHint = cur.ResultText
+		}
+		m.mu.Unlock()
+		m.Finish(p.SessionID, false)
 		return
 	}
 

@@ -1,6 +1,6 @@
-# google转发管理（开源免费无限版 · v1.1.5）
+# google转发管理（开源免费无限版 · v1.1.6）
 
-[![Version: v1.1.5](https://img.shields.io/badge/Version-v1.1.5-0ea5e9.svg)](#)
+[![Version: v1.1.6](https://img.shields.io/badge/Version-v1.1.6-0ea5e9.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![Concurrency: Unlimited](https://img.shields.io/badge/Concurrent%20Windows-%E2%88%9E%20Unlimited-f59e0b.svg)](#)
 [![Proxy: HTTP / SOCKS5 / Residential](https://img.shields.io/badge/Proxy-HTTP%20%7C%20SOCKS5%20%7C%20Webshare-6366f1.svg)](#)
@@ -72,7 +72,7 @@
 
 ## 📊 两种免费形态对比
 
-| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.5`） |
+| 核心能力 | 🌐 单文件开源 HTML 版（`index.html`） | 💻 开源免费 `.exe` 全能桌面版（`v1.1.6`） |
 | :--- | :---: | :---: |
 | 零登录 / 零卡密 / 无限次提取 RT | ✅ 支持（浏览器纯 JS PKCE S256） | ✅ 支持（自动监听本地回调免粘贴） |
 | **∞ 无限制自动并发隔离 Chrome 窗口** | 手动多开浏览器 | ✅ **默认 ∞ 无限制自动并发 + Win32 Job 清理** |
@@ -93,7 +93,7 @@
 4. 支持实时 2FA 计算、母子家庭组额度追踪，以及一键导出 **CLIProxyAPI JSON / CSV**。
 
 ### 方式 B：下载无限制开源 `google转发管理.exe`（Windows 10/11 x64）
-1. 前往本仓库 **[Releases (v1.1.5)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
+1. 前往本仓库 **[Releases (v1.1.6)](../../releases)** 或 `releases/google转发管理.exe` 下载单个 `.exe`；
 2. **双击直接运行**（无需任何运行库或补丁），自动弹出独立桌面控制台（`http://127.0.0.1:5399/`）；
 3. 首次在界面 **「⚙ Google OAuth 客户端配置」** 填入 `Client ID` 与 `Client Secret`（DPAPI 加密保存于本机），或启动时通过 `--client-id` / `--client-secret` 或环境变量 `AG_OAUTH_CLIENT_ID` / `AG_OAUTH_CLIENT_SECRET` 传入；
 4. 支持以下常用代理直连格式（授权台单条直填 / 批量队列尾列 / 自定义代理池通用）：

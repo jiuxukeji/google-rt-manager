@@ -148,10 +148,10 @@ function quickOpenAuthTab(){
 }
 
 // ---------- Verify Mode & Batch Queue (In-Memory Only) ----------
-const VERIFY_MODE_KEY='kp_local_verify_mode';
+const VERIFY_MODE_KEY='kp_local_verify_mode_v2';
 function getAgVerifyMode(){
-  const v=($('#agVerifyMode')?.value)||localStorage.getItem(VERIFY_MODE_KEY)||'fast';
-  return (v==='fast'||v==='skip'||v==='full')?v:'fast';
+  const v=($('#agVerifyMode')?.value)||localStorage.getItem(VERIFY_MODE_KEY)||'skip';
+  return (v==='fast'||v==='skip'||v==='full')?v:'skip';
 }
 function saveAgVerifyMode(){
   try{localStorage.setItem(VERIFY_MODE_KEY,getAgVerifyMode());}catch(e){}
@@ -159,7 +159,7 @@ function saveAgVerifyMode(){
 function initAgVerifyMode(){
   const sel=$('#agVerifyMode');if(!sel)return;
   const saved=localStorage.getItem(VERIFY_MODE_KEY);
-  sel.value=(saved==='fast'||saved==='skip'||saved==='full')?saved:'fast';
+  sel.value=(saved==='fast'||saved==='skip'||saved==='full')?saved:'skip';
 }
 
 function looksLikeProxyToken(tok){
@@ -441,7 +441,7 @@ function renderSessions(list){
     code_received:'已捕获回调码',
     extracting:'本机提取 RT/AT…',
     verifying:'探活 / 验模型中…',
-    done:'✓ 已完成入库',
+    done:'✓ RT 已提取入库',
     timeout:'⏱ 超时已回收',
     cancelled:'已取消并清理',
     error:'✗ 授权/验证异常',
@@ -537,6 +537,7 @@ function renderSessions(list){
       sh.style.color=s.stage==='login_done'?'#4ade80':'var(--soft)';
       card.appendChild(sh);
     }
+    if(s.warning)card.appendChild(el('div','warn-note','⚠ '+s.warning));
     if(s.error)card.appendChild(el('div','err-txt',s.error));
 
     if(s.login_detected||s.stage==='login_done'||s.stage==='waiting'||s.stage==='code_received'||s.stage==='extracting'||s.stage==='verifying'||s.stage==='done'||Boolean(s.saved_account_id)){
@@ -580,6 +581,12 @@ function renderSessions(list){
       card.appendChild(ops);
     }else{
       const ops=el('div','actions');
+      if(s.validation_url){
+        const bVal=el('button','sm gold','🔓 去原浏览器完成 Google 验证 →');
+        bVal.title='在当前已登录且带专属代理 IP 的隔离谷歌浏览器中直接打开 Google 人工验证链接';
+        bVal.onclick=()=>openSessionValidation(s.session_id);
+        ops.appendChild(bVal);
+      }
       const bOpen=el('button','sm primary','🌐 重新打开浏览器');
       bOpen.title='前置当前保留的谷歌浏览器，或使用原账号登录缓存与代理重新打开';
       bOpen.onclick=()=>reopenSession(s.session_id,'browser');
@@ -628,6 +635,14 @@ async function setSessionAccountRole(s,role){
     await pollSessions();
     if(s.saved_account_id)await loadLocalDashboard();
   }catch(e){toast('设置角色失败：'+e.message,'err');}
+}
+
+async function openSessionValidation(sessionId){
+  try{
+    const d=await jpost('/session/open-validation',{session_id:sessionId});
+    toast(d.message||'已在原隔离浏览器打开 Google 验证页','ok');
+    await pollSessions();
+  }catch(e){toast('打开验证页失败：'+e.message,'err');}
 }
 
 async function reopenSession(sessionId,mode){

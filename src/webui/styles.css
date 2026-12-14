@@ -543,6 +543,7 @@ td.mono{font-family:Consolas,ui-monospace,monospace;font-size:11.5px}
 tr.row-parent td:first-child{border-left:3px solid #f59e0b}
 tr.row-parent{background:rgba(245,158,11,.04)}
 .danger-box{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);border-radius:8px;padding:10px 12px;color:#fecaca;font-size:12.5px}
+.warn-note{background:rgba(245,158,11,.11);border:1px solid rgba(245,158,11,.4);border-radius:6px;padding:6px 9px;color:#fde68a;font-size:11.5px;line-height:1.55}
 
 @media(max-width:960px){
   .sidebar{width:190px}

@@ -1,6 +1,6 @@
 //go:build windows
 
-// google转发管理 v1.1.5 — Open Source Unrestricted Local Edition (MIT).
+// google转发管理 v1.1.6 — Open Source Unrestricted Local Edition (MIT).
 // Zero login, zero quota limits, zero card keys, zero cloud dependencies.
 // Unlimited automatic concurrent isolated Chrome windows + direct custom HTTP/SOCKS5/Webshare proxy IP login.
 // Anyone can extract unlimited Google Antigravity refresh tokens, run a local
@@ -33,7 +33,7 @@ import (
 //go:embed webui/*
 var webuiFS embed.FS
 
-const HelperVersion = "1.1.5"
+const HelperVersion = "1.1.6"
 
 // Strict loopback-only origin allowlist (populated dynamically with the active loopback listen port).
 var allowedOrigins = map[string]bool{}
@@ -1983,6 +1983,25 @@ func main() {
 				"ok":      true,
 				"session": v,
 			})
+			return
+
+		case "/session/open-validation":
+			if r.Method != http.MethodPost {
+				writeJSON(w, r, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+				return
+			}
+			var body struct {
+				SessionID string `json:"session_id"`
+			}
+			if !readJSON(w, r, &body) {
+				return
+			}
+			v, msg, err := mgr.OpenValidationURL(strings.TrimSpace(body.SessionID))
+			if err != nil {
+				writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "message": msg, "session": v})
 			return
 
 		case "/session/reopen":

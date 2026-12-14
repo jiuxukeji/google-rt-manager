@@ -931,18 +931,36 @@ type agProvisionMeta struct {
 
 func loadAndOnboardAntigravityLocal(client *http.Client, accessToken string) agProvisionMeta {
 	var meta agProvisionMeta
+	type ineligibleTierItem struct {
+		ReasonCode    string `json:"reasonCode"`
+		ReasonMessage string `json:"reasonMessage"`
+		ValidationURL string `json:"validationUrl"`
+	}
 	type loadResp struct {
 		CurrentTier             *struct{ ID string } `json:"currentTier"`
+		PaidTier                *struct{ ID string } `json:"paidTier"`
 		CloudAICompanionProject string               `json:"cloudaicompanionProject"`
 		AllowedTiers            []struct {
 			ID        string `json:"id"`
 			IsDefault bool   `json:"isDefault"`
 		} `json:"allowedTiers"`
-		IneligibleTiers []struct {
-			ReasonCode    string `json:"reasonCode"`
-			ReasonMessage string `json:"reasonMessage"`
-			ValidationURL string `json:"validationUrl"`
-		} `json:"ineligibleTiers"`
+		IneligibleTiers []ineligibleTierItem `json:"ineligibleTiers"`
+	}
+	captureIneligible := func(items []ineligibleTierItem) {
+		for _, f := range items {
+			vurl := strings.TrimSpace(f.ValidationURL)
+			reason := strings.TrimSpace(strings.TrimPrefix(f.ReasonCode+": "+f.ReasonMessage, ": "))
+			if vurl != "" {
+				meta.ValidationURL = vurl
+				if reason != "" {
+					meta.IneligibleReason = reason
+				}
+				return
+			}
+			if reason != "" && meta.IneligibleReason == "" {
+				meta.IneligibleReason = reason
+			}
+		}
 	}
 	callLoad := func() *loadResp {
 		st, raw, err := agPostJSON(client, agCloudBase+"/v1internal:loadCodeAssist", accessToken, map[string]any{
@@ -979,13 +997,18 @@ func loadAndOnboardAntigravityLocal(client *http.Client, accessToken string) agP
 	if d == nil {
 		return meta
 	}
-	if d.CurrentTier != nil {
+	if d.PaidTier != nil && d.PaidTier.ID != "" {
+		meta.Tier = d.PaidTier.ID
+	} else if d.CurrentTier != nil {
 		meta.Tier = d.CurrentTier.ID
 	}
 	meta.Project = d.CloudAICompanionProject
+	if len(d.IneligibleTiers) > 0 {
+		captureIneligible(d.IneligibleTiers)
+	}
 
-	// Auto-onboard fresh Google accounts before probing generateChat
-	if meta.Tier == "" && len(d.AllowedTiers) > 0 {
+	// Auto-onboard fresh Google accounts before probing generateChat (only when no validation lock is blocking)
+	if meta.Tier == "" && meta.ValidationURL == "" && len(d.AllowedTiers) > 0 {
 		pick := ""
 		for _, pref := range []string{"g1-ultra-tier", "g1-pro-tier"} {
 			for _, t := range d.AllowedTiers {
@@ -1054,19 +1077,19 @@ func loadAndOnboardAntigravityLocal(client *http.Client, accessToken string) agP
 				time.Sleep(1200 * time.Millisecond)
 			}
 			if d2 := callLoad(); d2 != nil {
-				if d2.CurrentTier != nil && d2.CurrentTier.ID != "" {
+				if d2.PaidTier != nil && d2.PaidTier.ID != "" {
+					meta.Tier = d2.PaidTier.ID
+				} else if d2.CurrentTier != nil && d2.CurrentTier.ID != "" {
 					meta.Tier = d2.CurrentTier.ID
 				}
 				if d2.CloudAICompanionProject != "" {
 					meta.Project = d2.CloudAICompanionProject
 				}
+				if len(d2.IneligibleTiers) > 0 {
+					captureIneligible(d2.IneligibleTiers)
+				}
 			}
 		}
-	}
-	if meta.Tier == "" && len(d.IneligibleTiers) > 0 {
-		f := d.IneligibleTiers[0]
-		meta.ValidationURL = strings.TrimSpace(f.ValidationURL)
-		meta.IneligibleReason = strings.TrimSpace(strings.TrimPrefix(f.ReasonCode+": "+f.ReasonMessage, ": "))
 	}
 	return meta
 }
@@ -1271,6 +1294,14 @@ func agVerifyModelsLocal(rt string, models []string, mode, proxyURL string) agVe
 	if usable == 0 {
 		outPrecond = precondDetail
 		outValURL = prov.ValidationURL
+		if outPrecond == "" && len(results) > 0 {
+			for _, r := range results {
+				if r.Code != 0 || r.Error != "" {
+					outPrecond = fmt.Sprintf("模型接口返回 HTTP %d (%s)", r.Code, r.Error)
+					break
+				}
+			}
+		}
 	}
 	effTier := prov.Tier
 	if effTier == "" {

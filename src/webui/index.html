@@ -21,7 +21,7 @@
             </svg>
           </div>
           <div class="brand-meta">
-            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.5 开源</span></h1>
+            <h1>google<span>转发管理</span> <span class="ver-pill">v1.1.6 开源</span></h1>
             <div class="brand-sub">无限并发 · 直连 IP · 免费无限提取 RT</div>
           </div>
         </div>
@@ -96,7 +96,7 @@
           <span class="cmd-sub" id="pageSub">开源免费无限提取 RT · ∞ 无限制自动并发窗口 · 支持直接接入 HTTP/SOCKS5/住宅 IP 登录 · 极速登录直跳 RT 提取</span>
         </div>
         <div class="actions">
-          <span class="b valid" id="engineBadge">开源免费版 v1.1.5 · ∞ 无限制</span>
+          <span class="b valid" id="engineBadge">开源免费版 v1.1.6 · ∞ 无限制</span>
           <button class="gold sm" id="btnQuickAuth" onclick="quickOpenAuthTab()">+ 开启授权窗口 (0/∞)</button>
         </div>
       </header>
@@ -136,8 +136,8 @@
               <div class="field" style="margin-bottom:0">
                 <label for="agVerifyMode">提取后模型验证策略</label>
                 <select id="agVerifyMode" onchange="saveAgVerifyMode()">
-                  <option value="fast">⚡ 极速探活（1~2 核心模型 · 约 3 秒 · 推荐）</option>
-                  <option value="skip">🚀 跳过验模型（提取 RT/AT 秒入库 · 约 1 秒）</option>
+                  <option value="skip" selected>🚀 跳过验模型（提取 RT/AT 秒入库 · 推荐 · 约 1 秒）</option>
+                  <option value="fast">⚡ 极速探活（1~2 核心模型 · 自动检测需验证锁）</option>
                   <option value="full">🔍 全量验活（全部 29 模型 · 约 35 秒）</option>
                 </select>
               </div>
@@ -740,7 +740,7 @@
     <div class="sb-grp">
       <span class="sb-item">内核隔离: Win32 Job + UIA + DPAPI</span>
       <span class="sb-sep"></span>
-      <span class="sb-item mono">v1.1.5 MIT Open Source</span>
+      <span class="sb-item mono">v1.1.6 MIT Open Source</span>
     </div>
   </footer>
 </div>
