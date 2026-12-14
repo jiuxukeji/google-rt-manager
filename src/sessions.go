@@ -274,6 +274,11 @@ type SessionManager struct {
 func newSessionManager(timeout time.Duration, defaultProxy string, devMode bool, vault *LocalVault, maxConcurrent int) *SessionManager {
 	home, _ := os.UserHomeDir()
 	rootDir := filepath.Join(home, ".kp-ag-browser")
+	if vault != nil && strings.TrimSpace(vault.path) != "" {
+		if defPath, dErr := defaultLocalVaultPath(); dErr == nil && !strings.EqualFold(filepath.Clean(vault.path), filepath.Clean(defPath)) {
+			rootDir = filepath.Join(filepath.Dir(vault.path), "browser-profiles")
+		}
+	}
 	_ = os.MkdirAll(rootDir, 0o700)
 	if maxConcurrent < 0 {
 		maxConcurrent = DefaultMaxConcurrentSessions
@@ -333,6 +338,9 @@ func (m *SessionManager) protectedProfileNames() map[string]bool {
 }
 
 func (m *SessionManager) sweepStaleProfiles() {
+	if m.vault == nil {
+		return
+	}
 	entries, err := os.ReadDir(m.rootDir)
 	if err != nil {
 		return
@@ -340,17 +348,18 @@ func (m *SessionManager) sweepStaleProfiles() {
 	protected := m.protectedProfileNames()
 	cutoff := time.Now().Add(-10 * time.Minute)
 	for _, e := range entries {
-		if !e.IsDir() || !validProfileDirNameRe.MatchString(e.Name()) {
+		name := e.Name()
+		if !e.IsDir() || !validProfileDirNameRe.MatchString(name) {
 			continue
 		}
-		if protected[e.Name()] {
+		if strings.HasPrefix(name, "acct_") || strings.HasPrefix(name, "unlock_") || protected[name] {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
-		full := filepath.Join(m.rootDir, e.Name())
+		full := filepath.Join(m.rootDir, name)
 		_ = removeProfileDir(full)
 	}
 }

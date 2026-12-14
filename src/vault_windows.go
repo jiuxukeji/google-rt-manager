@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -440,10 +441,26 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 		},
 	}
 	loadedOK := false
-	if enc, err := os.ReadFile(vp); err == nil && len(enc) > 0 {
-		if plain, err := dpapiUnprotect(enc, entropy); err == nil {
+	if fi, stErr := os.Stat(vp); stErr == nil && !fi.IsDir() && fi.Size() > 0 {
+		var enc []byte
+		var readErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			enc, readErr = os.ReadFile(vp)
+			if readErr == nil && len(enc) > 0 {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		var loadErr error
+		if readErr != nil {
+			loadErr = fmt.Errorf("读取文件被占用或无权限: %v", readErr)
+		} else if plain, dErr := dpapiUnprotect(enc, entropy); dErr != nil {
+			loadErr = fmt.Errorf("DPAPI 解密失败（可能是换了 Windows 用户或以管理员身份运行）: %v", dErr)
+		} else {
 			var loaded localVaultPayload
-			if json.Unmarshal(plain, &loaded) == nil {
+			if jErr := json.Unmarshal(plain, &loaded); jErr != nil {
+				loadErr = fmt.Errorf("加密库 JSON 解析失败: %v", jErr)
+			} else {
 				if loaded.ProxyConfig.Provider == "" {
 					loaded.ProxyConfig.Provider = "webshare"
 				}
@@ -462,9 +479,78 @@ func openLocalVault(customPath string) (*LocalVault, error) {
 				loadedOK = true
 			}
 		}
+		if !loadedOK {
+			backupDir := filepath.Join(filepath.Dir(vp), "backups")
+			_ = os.MkdirAll(backupDir, 0o700)
+			savedCopy := ""
+			if len(enc) > 0 {
+				savedCopy = filepath.Join(backupDir, fmt.Sprintf("local_vault_unreadable_%s.dpapi", time.Now().Format("20060102_150405")))
+				_ = os.WriteFile(savedCopy, enc, 0o600)
+			}
+			if entries, rdErr := os.ReadDir(backupDir); rdErr == nil {
+				var cands []os.FileInfo
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".dpapi") || strings.Contains(e.Name(), "unreadable") {
+						continue
+					}
+					if info, iErr := e.Info(); iErr == nil && info.Size() > 0 {
+						cands = append(cands, info)
+					}
+				}
+				sort.Slice(cands, func(i, j int) bool { return cands[i].ModTime().After(cands[j].ModTime()) })
+				for _, info := range cands {
+					bRaw, bErr := os.ReadFile(filepath.Join(backupDir, info.Name()))
+					if bErr != nil || len(bRaw) == 0 {
+						continue
+					}
+					bPlain, uErr := dpapiUnprotect(bRaw, entropy)
+					if uErr != nil {
+						continue
+					}
+					var recovered localVaultPayload
+					if json.Unmarshal(bPlain, &recovered) == nil {
+						if recovered.ProxyConfig.Provider == "" {
+							recovered.ProxyConfig.Provider = "webshare"
+						}
+						if recovered.ProxyConfig.CountryCode == "" {
+							recovered.ProxyConfig.CountryCode = "US"
+						}
+						if recovered.ProxyConfig.NextSlot < 1 {
+							recovered.ProxyConfig.NextSlot = 1
+						}
+						if recovered.BykeyConfig.BaseURL == "" {
+							recovered.BykeyConfig = defaultBykeyConfig()
+						} else {
+							normalizeBykeyConfig(&recovered.BykeyConfig)
+						}
+						v.data = recovered
+						loadedOK = true
+						_ = v.saveLocked()
+						break
+					}
+				}
+			}
+			if !loadedOK {
+				extra := ""
+				if savedCopy != "" {
+					extra = fmt.Sprintf("\n原文件已自动留档备份至：%s", savedCopy)
+				}
+				return nil, fmt.Errorf("检测到已有本地加密库 %s（%d 字节）但无法读取（%v）。为防止覆盖丢失你原有的账号数据，程序已拒绝以空库启动！请确认：1) 使用原来相同的 Windows 账户（勿随意切换「以管理员身份运行」）；2) 彻底关闭旧版程序后再打开。%s", vp, fi.Size(), loadErr, extra)
+			}
+		}
 	}
 	if normalizePlatformConfig(&v.data.PlatformConfig) && loadedOK {
 		_ = v.saveLocked()
+	}
+	if loadedOK && (len(v.data.Accounts) > 0 || len(v.data.FamilyParents) > 0 || len(v.data.PlatformPool) > 0) {
+		dailyName := fmt.Sprintf("local_vault_daily_%s.dpapi", time.Now().Format("20060102"))
+		dailyPath := filepath.Join(filepath.Dir(vp), "backups", dailyName)
+		if _, err := os.Stat(dailyPath); os.IsNotExist(err) {
+			if rawEnc, rErr := os.ReadFile(vp); rErr == nil && len(rawEnc) > 0 {
+				_ = os.MkdirAll(filepath.Dir(dailyPath), 0o700)
+				_ = os.WriteFile(dailyPath, rawEnc, 0o600)
+			}
+		}
 	}
 	if !agOAuthClientFromEnv && v.data.OAuthClientID != "" && v.data.OAuthClientSecret != "" {
 		setActiveOAuthClient(v.data.OAuthClientID, v.data.OAuthClientSecret)

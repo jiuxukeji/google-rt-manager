@@ -1427,6 +1427,48 @@ func TestPersistentAccountBrowserProfilesAndProxyFormatExport(t *testing.T) {
 	}
 }
 
+func TestVaultNeverSilentlyOverwritesCorruptFileAndAutoRecovers(t *testing.T) {
+	// 1) Corrupt/unreadable existing vault WITH NO backup MUST fail loudly & archive raw bytes (never return empty vault!)
+	dir1 := t.TempDir()
+	vp1 := filepath.Join(dir1, "local_vault_v3.dpapi")
+	_ = os.WriteFile(vp1, []byte("not-valid-dpapi-ciphertext-bytes"), 0o600)
+	if _, err := openLocalVault(vp1); err == nil {
+		t.Fatalf("SECURITY/DATA-SAFETY FAILURE: openLocalVault MUST refuse to return an empty vault for unreadable existing file")
+	}
+	unreadableCopies, _ := filepath.Glob(filepath.Join(dir1, "backups", "local_vault_unreadable_*.dpapi"))
+	if len(unreadableCopies) == 0 {
+		t.Fatalf("expected unreadable vault bytes to be archived in backups/")
+	}
+
+	// 2) Corrupt primary vault WITH a valid backup MUST auto-recover all accounts seamlessly!
+	dir2 := t.TempDir()
+	vp2 := filepath.Join(dir2, "local_vault_v3.dpapi")
+	v2, err := openLocalVault(vp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.UpsertAccount(LocalOAuthAccount{
+		Email:        "precious@gmail.com",
+		RefreshToken: "1//0g_precious_rt",
+		AccountRole:  "parent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.CreateAutoBackup("pre_test"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate primary file corruption
+	_ = os.WriteFile(vp2, []byte("corrupted-primary-blob"), 0o600)
+	vRecovered, err := openLocalVault(vp2)
+	if err != nil {
+		t.Fatalf("expected auto-recovery from backups/, got err=%v", err)
+	}
+	accts := vRecovered.ListAccounts(false)
+	if len(accts) != 1 || accts[0].Email != "precious@gmail.com" || !accts[0].Locked {
+		t.Fatalf("expected recovered locked parent account, got %+v", accts)
+	}
+}
+
 func itoaPort(p int) string {
 	return strings.TrimSpace(string(rune('0'+p/1000)) + string(rune('0'+(p/100)%10)) + string(rune('0'+(p/10)%10)) + string(rune('0'+p%10)))
 }
